@@ -1,0 +1,17 @@
+# Arduino IDE / arduino-cli 构建产物（不纳入版本库）
+build/
+*.ino.bin
+*.ino.elf
+*.ino.hex
+*.ino.map
+*.map
+
+# 编辑器与工具本地配置
+.vscode/
+.trae/
+
+# 系统临时文件
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
