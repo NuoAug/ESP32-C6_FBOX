@@ -4,7 +4,7 @@
 
 ESP32-C6 桌面设备工程合集：翻转时钟（FZSZ）、摇一摇抽奖机（FBOX-Lot）、硬件监控测试（Test）。
 
-当前主线固件：`FBOX_程序/FBOX-FZSZ/FZSZ-38/FZSZ-38.ino`
+当前主线固件：`FBOX_程序/FBOX-FZSZ/FZSZ-IMP/FZSZ-IMP.ino`
 
 ## 目录结构
 
@@ -20,7 +20,7 @@ FBOX/
 └── FBOX_程序/
     ├── FBOX-FZSZ/                 # 翻转时钟
     │   ├── FZSZ/                  # 初始版（保留不动）
-    │   ├── FZSZ-38/               # 当前主线
+    │   ├── FZSZ-IMP/               # 当前主线
     │   ├── FZSZ-Mirror/           # 无屏镜像版（Web 镜像调试）
     │   └── 翻转时钟物料/          # 元件实物照片、电路图、HTML 样例
     ├── FBOX-Lottery/

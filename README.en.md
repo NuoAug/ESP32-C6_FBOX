@@ -4,7 +4,7 @@
 
 ESP32-C6 desktop device collection: flip clock (**FZSZ**), shake-to-draw lottery (**FBOX-Lot**), and a hardware monitor / diagnostic sketch (**Test**).
 
-Current mainline firmware: `FBOX_程序/FBOX-FZSZ/FZSZ-38/FZSZ-38.ino`
+Current mainline firmware: `FBOX_程序/FBOX-FZSZ/FZSZ-IMP/FZSZ-IMP.ino`
 
 ## Repository layout
 
@@ -20,7 +20,7 @@ FBOX/
 └── FBOX_程序/
     ├── FBOX-FZSZ/                 # flip clock
     │   ├── FZSZ/                  # initial snapshot (kept untouched)
-    │   ├── FZSZ-38/               # current mainline
+    │   ├── FZSZ-IMP/               # current mainline
     │   ├── FZSZ-Mirror/           # headless version (mirrors canvas over HTTP)
     │   └── 翻转时钟物料/          # component photos, schematics, web-config preview
     ├── FBOX-Lottery/
@@ -38,7 +38,7 @@ I2C: SDA=GPIO2, SCL=GPIO1 (100 kHz); SPI: MOSI=6, SCK=7, CS=14, DC=15, RST=21, B
 
 ## Flashing
 
-Open the corresponding sketch folder in the Arduino IDE — **the folder name must match the `.ino` file name** (e.g. `FZSZ-38/FZSZ-38.ino`), then compile and upload. Board: ESP32-C6.
+Open the corresponding sketch folder in the Arduino IDE — **the folder name must match the `.ino` file name** (e.g. `FZSZ-IMP/FZSZ-IMP.ino`), then compile and upload. Board: ESP32-C6.
 
 ## Documentation
 

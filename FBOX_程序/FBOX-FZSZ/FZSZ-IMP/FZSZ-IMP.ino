@@ -46,6 +46,11 @@
 #include "Orbitron_Bold_16.h"
 #include "Orbitron_Bold_10.h"
 
+/* ============================ 固件版本水印 ============================ */
+// 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
+// 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
+#define FW_TAG "IMP40"
+
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
 #define WHITE  0xFFFF
@@ -1920,6 +1925,13 @@ void drawPomodoroUI()
 
   // 顶部标签：30 分钟为 FOCUS，5 分钟为 BREAK（按实测宽度居中，见 drawTopLabel）
   drawTopLabel(pomoIsFocus ? "FOCUS" : "BREAK", WHITE);
+
+  // 版本水印（调试期用，稳定后可删除本段）：右下角 10pt 灰字
+  gfx->setFont(&Orbitron_Bold_10);
+  gfx->setTextColor(GRAY);
+  int vw = textWidth(FW_TAG);
+  gfx->setCursor(240 - vw - 14, 232);
+  gfx->print(FW_TAG);
 }
 
 /* 顶部居中标签：按 getTextBounds 实测宽度居中；若超出可视安全宽度则自动降到 10pt，
