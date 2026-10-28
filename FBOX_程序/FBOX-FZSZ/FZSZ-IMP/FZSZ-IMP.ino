@@ -49,7 +49,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP42"
+#define FW_TAG "IMP43"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -1912,7 +1912,7 @@ void drawPomodoroUI()
 
   int cx = 120 + rotOffsetX;
   int cy = 120;
-  int r  = 92;   // 100→92：外圈留白 20px→28px，避免圆盘被外壳内框遮住
+  int r  = 99;   // 圈到屏边留白 21px（1.3 寸 240×240 ≈ 0.097mm/px → 约 2.0mm）
 
   gfx->drawCircle(cx, cy, r, WHITE);
 
@@ -1999,7 +1999,7 @@ void drawArc(float start, float end)
 {
   int cx = 120 + rotOffsetX;
   int cy = 120;
-  int r  = 92;   // 100→92：外圈留白 20px→28px，避免圆盘被外壳内框遮住
+  int r  = 99;   // 圈到屏边留白 21px（1.3 寸 240×240 ≈ 0.097mm/px → 约 2.0mm）
 
   for (float a = start; a < end; a += 0.02)
   {
