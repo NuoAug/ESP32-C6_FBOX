@@ -40,6 +40,20 @@ I2C：SDA=GPIO2、SCL=GPIO1（100 kHz）；SPI：MOSI=6、SCK=7、CS=14、DC=15�
 
 用 Arduino IDE 打开对应 sketch 目录（**文件夹名必须与 `.ino` 同名**），编译后烧录。
 
+**工具菜单固定设置**（2026-10-28 定，之后一律按此烧录）：
+
+| 选项 | 取值 |
+|---|---|
+| 开发板 | ESP32C6 Dev Module |
+| **USB CDC On Boot** | **Enabled** |
+| **Partition Scheme** | **Huge APP (3MB No OTA/1MB SPIFFS)** |
+| CPU Frequency | 160MHz (WiFi) |
+| Flash Frequency / Mode / Size | 80MHz / QIO / 4MB (32Mb) |
+| Core Debug Level / JTAG Adapter | None / Disabled |
+| Erase All Flash Before Sketch Upload | Disabled |
+
+前两项为定制项；其余保持默认即可。这些是 IDE 的板级选项（保存在本机），换板或重装 IDE 后需重新确认。
+
 ## 文档
 
 - [项目AI交接说明](交接说明/项目AI交接说明.md)

@@ -40,6 +40,20 @@ I2C: SDA=GPIO2, SCL=GPIO1 (100 kHz); SPI: MOSI=6, SCK=7, CS=14, DC=15, RST=21, B
 
 Open the corresponding sketch folder in the Arduino IDE — **the folder name must match the `.ino` file name** (e.g. `FZSZ-IMP/FZSZ-IMP.ino`), then compile and upload. Board: ESP32-C6.
 
+Fixed Tools-menu settings (decided 2026-10-28, use these for every build):
+
+| Option | Value |
+|---|---|
+| Board | ESP32C6 Dev Module |
+| **USB CDC On Boot** | **Enabled** |
+| **Partition Scheme** | **Huge APP (3MB No OTA/1MB SPIFFS)** |
+| CPU Frequency | 160MHz (WiFi) |
+| Flash Frequency / Mode / Size | 80MHz / QIO / 4MB (32Mb) |
+| Core Debug Level / JTAG Adapter | None / Disabled |
+| Erase All Flash Before Sketch Upload | Disabled |
+
+The first two are custom values; the rest are defaults. These options are stored locally by the IDE, so re-check them after switching boards or reinstalling.
+
 ## Documentation
 
 The handover documents are written in Chinese:

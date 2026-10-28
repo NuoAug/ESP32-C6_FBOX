@@ -120,6 +120,7 @@ git bundle create fbox-2026-10-27.bundle --all   # 全量导出单文件冷备
 - 屏幕初始化后立即 `fillScreen(BLACK)` 清屏，避免 WiFi 连接期间花屏。
 - 240×240 旋转后硬件偏移为 `(0,0)`，`rotOffsetX` 恒为 0。
 - **黑位参数（`-32` 同步 Test 版实测值）**：背光 GPIO22 走 LEDC PWM（5 kHz / 10 位）降到 **35%**、`VRH(0xC3)=0x0C`、`VCOM(0xC5)=0x39`，`gfx->begin()` 后由 `applyScreenDefaults()` 应用；面板漏光/白斑无法软件消除，只能整体压暗掩盖。
+- **烧录工具设置（2026-10-28 定为固定默认，务必照此烧录）**：开发板 **ESP32C6 Dev Module**；**USB CDC On Boot = Enabled**；**Partition Scheme = Huge APP (3MB No OTA/1MB SPIFFS)**；其余保持默认（CPU 160MHz WiFi、Flash 80MHz / QIO / 4MB(32Mb)、Core Debug None、JTAG Disabled、Erase All Flash Before Upload Disabled）。这属于 Arduino IDE 的**板级选项，不在源码里**，重装 IDE 或换板后需重新确认；固件体积已接近默认分区上限，改回 Default 4MB with spiffs 会编译报"text section exceeds available space"。
 - OLED 曾出现过雪花噪点问题（SPI 速度过高 + 数据线虚焊），根治靠补焊 MOSI/SCK、降低 SPI 速度（如 8MHz）。
 
 ## 6. 核心功能与工程约定
