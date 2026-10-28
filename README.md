@@ -1,5 +1,7 @@
 # FBOX
 
+**中文** | [English](README.en.md)
+
 ESP32-C6 桌面设备工程合集：翻转时钟（FZSZ）、摇一摇抽奖机（FBOX-Lot）、硬件监控测试（Test）。
 
 当前主线固件：`FBOX_程序/FBOX-FZSZ/FZSZ-38/FZSZ-38.ino`
@@ -9,7 +11,8 @@ ESP32-C6 桌面设备工程合集：翻转时钟（FZSZ）、摇一摇抽奖机�
 ```text
 FBOX/
 ├── .gitignore                     # 排除构建产物与编辑器本地配置
-├── README.md                      # 本文件
+├── README.md                      # 本文件（中文，仓库首页默认显示）
+├── README.en.md                   # 英文版
 ├── 交接说明/                      # 文档目录
 │   ├── 项目AI交接说明.md          # 交接主文档：目录结构、版本规则、硬件引脚、故障记录
 │   └── BMI160测试校准说明.md      # BMI160 轴向实测 / 初始化确认 / 零偏与姿态标定
