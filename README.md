@@ -44,3 +44,4 @@ I2C：SDA=GPIO2、SCL=GPIO1（100 kHz）；SPI：MOSI=6、SCK=7、CS=14、DC=15�
 
 - [项目AI交接说明](交接说明/项目AI交接说明.md)
 - [BMI160 测试校准说明](交接说明/BMI160测试校准说明.md)
+- [Git 常用命令速查](交接说明/git常用命令.md)
