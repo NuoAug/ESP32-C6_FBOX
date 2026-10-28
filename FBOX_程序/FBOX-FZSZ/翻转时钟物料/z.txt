@@ -1,0 +1,35 @@
+## 一、像素怎么上屏（驱动链路，库通用机制）
+- 屏对象在 L86-87 ：
+  Plain Text
+  
+  `Arduino_DataBus *bus = new Arduino_HWSPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, -1);
+  Arduino_ST7789 *gfx = new Arduino_ST7789(bus, TFT_RST, 0, true, 240, 240, 0, 0);`
+是 Arduino_GFX 库 + ST7789 控制器，经 SPI(HWSPI) 驱动，物理分辨率 240×240 。
+
+- 机制（按 Arduino_GFX 非画布版通用行为）：每个绘图原语（`fillRect` /`fillCircle` /`drawLine` /`setCursor` +`print` /`fillScreen` ）都会 通过 SPI 直接写屏内 GRAM ，即时上屏、 无软件双缓冲、无 flush 调用 。你看到的就是"画了即有"。
+- 含义： "先擦旧、再画新"完全由你自己代码控制 ——这是你能重排的核心自由度，也是动态刷新的坑（见第三节）。
+## 二、坐标系与字符定位（重设计的坐标基础）
+- 逻辑坐标 0~239，四向原点都从 (0,0) 起。
+- `textWidth()` 封装（ L1256-1262 ）：底层就是`gfx->getTextBounds(s,0,0,&x1,&y1,&w,&h)` 取 像素宽 。居中 =`setCursor(cx - tw/2, y)` ；右对齐 =`setCursor(cx - tw, y)` 。这是你排版最常用的工具。
+- 项目已示范三种定位方式，可照抄：
+  - 居中：`drawStaticUI` 用`setCursor(centerX - tw/2, y)` （ L1628-1638 ）
+  - 右对齐：`drawWeekday` 用`230 - tw` （右边距 10）（ L1271-1273 ）
+  - 动态清区再重画：先`fillRect` 抹掉旧数值矩形再写新值（ L1653-1655 ）
+## 三、画一次 vs 反复画 —— 重设计的关键分工
+显示内容分两类，改版时必须理解归属，否则会互相覆盖：
+
+类别 函数 何时执行 内容 静态 （画一次） `drawStaticUI` L1602 进画面/重进画面 清屏、3 条分隔线、TEMP/HUMI/CO2 标签、CO2 色条 动态 （反复擦重画） `drawValues` L1644 周期更新（数据节律，含方案刷新点 L2042-2195） 湿度/温度/CO2 数值动态区 动态 `updateClock` L1278 +`drawWeekday` 每秒 时间、星期 动态 `drawWeather` L1537 +`drawWeatherIcon` 天气更新时 天气框
+
+设计铁律 ：改动态数值区布局时，必须同步改那组`fillRect` 清区坐标（ L1653-1655 ），否则每帧残留旧数值叠影。
+
+## 四、翻面旋转补偿（140° 之外的轴心）
+翻转盒翻面换方向走 setRotationFix(rot) ： 重建 gfx 并`setRotation(r)` ，同时`rotOffsetX` 归零。90° 旋转下，居中/对称元素用`120 + rotOffsetX` 作 x 基准（番茄钟弧 drawArc L1753 即如此）。
+
+## 五、字体与图标约束（重设计必须知道的两件事）
+- 只用 Orbitron_Bold_40/20/16/10 四档， 全是英文数字字体，没有中文、没有 ° 字形 。温度度的圆圈是手绘`fillCircle(...,2,WHITE)` （ L1675-1676 ）。→ 图标/中文要么用位图数组、要么手绘、要么保持英文单字。
+- 天气图标走得是`drawWeatherIcon()` 、CO2 等级走`drawCo2Bar()` ——换图标在对应函数里替换即可。
+## 六、给你重设计的四步落点
+1. 先画 分区草图 （顶部时间 / 中部温度 / 底部湿度+CO2，或你的新布局），每个元素给「中心点 x,y + 尺寸」。
+2. 静态部分 写进`drawStaticUI` ， 动态数值 写进`drawValues` ，两者坐标别重叠。
+3. 用`textWidth` 居中/右对齐；旋转相关用`120+rotOffsetX` 基准。
+4. 动态区配对给`fillRect` 清区坐标。
