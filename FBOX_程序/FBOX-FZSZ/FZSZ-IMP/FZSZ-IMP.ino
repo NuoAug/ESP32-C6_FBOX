@@ -49,7 +49,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP40"
+#define FW_TAG "IMP42"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -101,7 +101,11 @@ const unsigned long WEATHER_INTERVAL = 1800000UL;
 
 /* ============================ 驱动 / 传感器对象 ============================ */
 Arduino_DataBus *bus = new Arduino_HWSPI(TFT_DC, TFT_CS, TFT_SCLK, TFT_MOSI, -1);
-Arduino_ST7789 *gfx = new Arduino_ST7789(bus, TFT_RST, 0, true, 240, 240, 0, 0);
+/* h 写 320（不是 240）：控制器 GRAM 是 240×320，240×240 玻璃挂在 GRAM 行 0..239。
+ * 旋转 1/3 会把绘制 x 方向映射到 GRAM 行上，画布宽度必须取 320 才够用；写成 240 时
+ * 旋转 3 够不到右半边，整页左移 80px（BREAK 贴左边、圆盘左侧被裁）。
+ * 旋转 0/2 仍是 240 宽 × 320 高，只用到 y=0..239，画面与原来完全一致。 */
+Arduino_ST7789 *gfx = new Arduino_ST7789(bus, TFT_RST, 0, true, 240, 320, 0, 0);
 Adafruit_NeoPixel rgb(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
 
 Adafruit_AHTX0 aht;              // 温湿度传感器
@@ -304,7 +308,7 @@ unsigned long lastTilt = 0;
 unsigned long lastTiltRead = 0;  // 上次读取 BMI160 的时刻（节流 I2C，避免 loop 全速轮询）
 bool buzzerMuted = false;        // CO2 报警静音（前倾约 90° 静音）
 bool bootTiltGuard = true;       // 开机倾斜保护：先放平一次再启用倾斜切换
-int  rotOffsetX = 0;             // 圆心 X 偏移（240×240 方形屏恒为 0）
+int  rotOffsetX = 0;             // 绘制 X 偏移：旋转 3 需 +80，其余为 0（见 setRotationFix）
 
 /* ============================ 通用定时 ============================ */
 unsigned long lastSensor = 0;
@@ -365,7 +369,10 @@ void setRotationFix(uint8_t r)
   gfx->fillScreen(BLACK);              // 先在旧旋转下清屏
   curRotation = r;
   gfx->setRotation(r);
-  rotOffsetX = 0;                      // 复位圆心偏移，确保 cx = 120 + rotOffsetX 恒为屏中心
+  /* 旋转 3（MY|MV）把绘制 x 方向反向后映射到 GRAM 行：玻璃在 GRAM 行 0..239，
+   * 对应的可绘制区间是 x=80..319，所以整页必须右移 80 才落在可见区中心；
+   * 旋转 0/1 的 x 映射方向不反向，可见区就是 x=0..239，偏移保持 0。 */
+  rotOffsetX = (r == 3) ? 80 : 0;
 }
 
 /* 蜂鸣器：非阻塞发声。beep() 设置音调与截止时刻，beepUpdate() 在 loop 中到点关断。 */
@@ -1930,17 +1937,16 @@ void drawPomodoroUI()
   gfx->setFont(&Orbitron_Bold_10);
   gfx->setTextColor(GRAY);
   int vw = textWidth(FW_TAG);
-  gfx->setCursor(240 - vw - 14, 232);
+  gfx->setCursor(rotOffsetX + 240 - vw - 14, 232);
   gfx->print(FW_TAG);
 }
 
-/* 顶部居中标签：按 getTextBounds 实测宽度居中；若超出可视安全宽度则自动降到 10pt，
- * 并做左右夹紧，保证两端都不会落到外壳内框之外（BREAK 左侧被裁的修复）。 */
+/* 顶部居中标签：按 getTextBounds 实测宽度居中；超宽则降到 10pt，
+ * 再把结果夹在可见窗口内（左右各留 20px），作为异常宽度的兜底。 */
 void drawTopLabel(const char* s, uint16_t color)
 {
-  const int CX    = 120 + rotOffsetX;   // 屏中心
-  const int SAFE  = 170;                // 可视安全宽度：240 - 2×35
-  const int LONG  = 60;                 // 单字最大允许宽度（夹紧用）
+  const int CX   = 120 + rotOffsetX;    // 屏中心（旋转 3 已由 rotOffsetX 补偿到可见区中心）
+  const int SAFE = 170;                 // 16pt 允许的最大宽度，超出降 10pt
 
   int16_t  x1 = 0, y1 = 0;
   uint16_t w = 0, h = 0;
@@ -1954,8 +1960,10 @@ void drawTopLabel(const char* s, uint16_t color)
   }
 
   int x = CX - (int)w / 2 - x1;         // 减 x1：扣除字模左边界偏移，才是真正居中
-  if (x < LONG)                    x = LONG;
-  if (x + (int)w > 240 - LONG)     x = 240 - LONG - (int)w;
+  const int LEFT  = 20 + rotOffsetX;    // 可见窗口左缘 + 20px
+  const int RIGHT = 220 + rotOffsetX;   // 可见窗口右缘 - 20px
+  if (x < LEFT)              x = LEFT;
+  if (x + (int)w > RIGHT)    x = RIGHT - (int)w;
 
   gfx->setTextColor(color);
   gfx->setCursor(x, 60);
