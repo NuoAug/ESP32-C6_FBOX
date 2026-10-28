@@ -1892,6 +1892,8 @@ void drawValues()
 /* ============================ 番茄钟 ============================ */
 
 /* 绘制番茄钟 UI（圆盘、刻度、标签） */
+void drawTopLabel(const char* s, uint16_t color);   // 前向声明（定义在本函数之后）
+
 void drawPomodoroUI()
 {
   gfx->fillScreen(BLACK);
@@ -1916,14 +1918,36 @@ void drawPomodoroUI()
     );
   }
 
-  // 顶部标签：30 分钟为 FOCUS，5 分钟为 BREAK（水平居中）
-  gfx->setFont(&Orbitron_Bold_16);
-  gfx->setTextColor(WHITE);
+  // 顶部标签：30 分钟为 FOCUS，5 分钟为 BREAK（按实测宽度居中，见 drawTopLabel）
+  drawTopLabel(pomoIsFocus ? "FOCUS" : "BREAK", WHITE);
+}
 
-  const char* pomoLabel = pomoIsFocus ? "FOCUS" : "BREAK";
-  int tw = textWidth(pomoLabel);
-  gfx->setCursor(cx - tw / 2, 60);
-  gfx->print(pomoLabel);
+/* 顶部居中标签：按 getTextBounds 实测宽度居中；若超出可视安全宽度则自动降到 10pt，
+ * 并做左右夹紧，保证两端都不会落到外壳内框之外（BREAK 左侧被裁的修复）。 */
+void drawTopLabel(const char* s, uint16_t color)
+{
+  const int CX    = 120 + rotOffsetX;   // 屏中心
+  const int SAFE  = 170;                // 可视安全宽度：240 - 2×35
+  const int LONG  = 60;                 // 单字最大允许宽度（夹紧用）
+
+  int16_t  x1 = 0, y1 = 0;
+  uint16_t w = 0, h = 0;
+
+  gfx->setFont(&Orbitron_Bold_16);
+  gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  if ((int)w > SAFE)                    // 16pt 放不下，降到 10pt 再测
+  {
+    gfx->setFont(&Orbitron_Bold_10);
+    gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  }
+
+  int x = CX - (int)w / 2 - x1;         // 减 x1：扣除字模左边界偏移，才是真正居中
+  if (x < LONG)                    x = LONG;
+  if (x + (int)w > 240 - LONG)     x = 240 - LONG - (int)w;
+
+  gfx->setTextColor(color);
+  gfx->setCursor(x, 60);
+  gfx->print(s);
 }
 
 /* 启动番茄钟：设置旋转/偏移、时长、类型并绘制 UI */
@@ -2022,13 +2046,8 @@ void pomoEndAlert()
     gfx->fillRect(70 + rotOffsetX, 170, 100, 25, BLACK);   // 清除 Running 文字与点
     gfx->fillRect(60 + rotOffsetX, 45, 120, 18, BLACK);    // 清除顶部 FOCUS/BREAK 标签
 
-    // 顶部显示 "Timed out"（橙色，水平居中）
-    gfx->setFont(&Orbitron_Bold_16);
-    gfx->setTextColor(ORANGE);
-    int cx = 120 + rotOffsetX;
-    int tw = textWidth("Timed out");
-    gfx->setCursor(cx - tw / 2, 60);
-    gfx->print("Timed out");
+    // 顶部显示 "Timed out"（橙色，超宽自动降字号并按安全区居中）
+    drawTopLabel("Timed out", ORANGE);
 
     // 记录耗尽时刻，用于超时计时
     pomoEndAt = pomoStart + (unsigned long)pomoMinutes * 60000UL;
