@@ -46,11 +46,12 @@
 #include "Orbitron_Bold_16.h"
 #include "Orbitron_Bold_10.h"
 #include "PomodoroLogic.h"
+#include "DisplayRaster.h"
 
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP48"
+#define FW_TAG "IMP49"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -280,6 +281,17 @@ volatile bool weatherDirty = false;   // 天气任务已更新数据，待 loop 
 int prevHour = -1;
 int prevMin  = -1;
 int prevSec  = -1;
+// 一块固定 24KB 局部缓冲，时钟/传感器/圆盘共用；只在 loop 所在线程操作。
+static uint16_t displayTile[240 * 50];
+static char lastHumidityText[16] = "";
+static char lastTemperatureText[16] = "";
+static char lastCo2Text[24] = "";
+
+/** 将完整局部图像一次传输，屏幕不经历“先清黑再逐字绘制”的空白阶段。 */
+void presentTile(fbox::Surface& tile, int x, int y)
+{
+  gfx->draw16bitRGBBitmap(x, y, tile.pixels, tile.width, tile.height);
+}
 
 /* ============================ 模式与番茄钟状态 ============================ */
 bool dashboardMode = true;       // true=仪表盘，false=番茄钟
@@ -1575,78 +1587,22 @@ void drawWeekday(int wday)
   gfx->print(WD[wday]);
 }
 
-/* 更新时钟显示（未同步显示 Connecting；同步后 HH:MM:SS 水平居中） */
+/* 时间数字格与冒号位置固定，整块离屏绘制；仅秒值变化时提交一次。 */
 void updateClock()
 {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) return;   // 尚未同步，屏上已显示 Connecting
-
-  // 首次同步成功：清除 Connecting，强制整点重绘
-  if (!timeSynced)
-  {
-    timeSynced = true;
-    gfx->fillRect(0, 0, 240, 50, BLACK);
-    prevHour = prevMin = prevSec = -1;
-  }
-
-  // 星期几变化时重绘（通常每天一次）
+  struct tm t;
+  if (!getLocalTime(&t, 0)) return; // 未同步不在显示函数内等待 NTP。
+  if (!timeSynced) { timeSynced = true; prevHour = prevMin = prevSec = -1; }
   static int prevWday = -1;
-  if (timeinfo.tm_wday != prevWday)
-  {
-    drawWeekday(timeinfo.tm_wday);
-    prevWday = timeinfo.tm_wday;
-  }
-
-  int h = timeinfo.tm_hour;
-  int m = timeinfo.tm_min;
-  int s = timeinfo.tm_sec;
-
-  gfx->setFont(&Orbitron_Bold_40);
-  gfx->setTextColor(CYAN);
-
-  // 以 240 宽整体水平居中：HH:MM:SS
-  int w2 = textWidth("00");   // 数字 xAdvance(34) > 位图宽(30)，清屏需留字间距余量
-  int wc = textWidth(":");
-  int x0 = (240 - (3 * w2 + 2 * wc)) / 2;
-  int xCol1 = x0 + w2;
-  int xMM   = xCol1 + wc;
-  int xCol2 = xMM + w2;
-  int xSS   = xCol2 + wc;
-
-  char buf[3];
-
-  if (h != prevHour)
-  {
-    gfx->fillRect(x0, 0, w2 + 6, 50, BLACK);
-    sprintf(buf, "%02d", h);
-    gfx->setCursor(x0, 42);
-    gfx->print(buf);
-    prevHour = h;
-  }
-
-  if (m != prevMin)
-  {
-    gfx->fillRect(xMM, 0, w2 + 6, 50, BLACK);
-    sprintf(buf, "%02d", m);
-    gfx->setCursor(xMM, 42);
-    gfx->print(buf);
-    prevMin = m;
-  }
-
-  if (s != prevSec)
-  {
-    gfx->fillRect(xSS, 0, w2 + 6, 50, BLACK);
-    sprintf(buf, "%02d", s);
-    gfx->setCursor(xSS, 42);
-    gfx->print(buf);
-    prevSec = s;
-  }
-
-  gfx->setCursor(xCol1, 44);
-  gfx->print(":");
-
-  gfx->setCursor(xCol2, 44);
-  gfx->print(":");
+  if (t.tm_wday != prevWday) { drawWeekday(t.tm_wday); prevWday = t.tm_wday; }
+  if (prevHour == t.tm_hour && prevMin == t.tm_min && prevSec == t.tm_sec) return;
+  char text[9];
+  snprintf(text, sizeof(text), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+  fbox::Surface tile{displayTile, 240, 50};
+  tile.clear();
+  fbox::timeText(tile, Orbitron_Bold_40, text, 42, CYAN);
+  presentTile(tile, 0, 0);
+  prevHour = t.tm_hour; prevMin = t.tm_min; prevSec = t.tm_sec;
 }
 
 /* ============================ 天气图标与展示 ============================ */
@@ -1891,8 +1847,14 @@ void drawWeather()
 /* ============================ 仪表盘绘制 ============================ */
 
 /* 绘制 CO2 等级色条：当前等级段高亮，其余段变暗 */
-void drawCo2Bar()
+void drawCo2Bar(bool force = false)
 {
+  static int previousLevel = -1;
+  static bool previousAvailable = false;
+  const int currentLevel = co2Level();
+  if (!force && currentLevel == previousLevel && previousAvailable == ens160Available) return;
+  previousLevel = currentLevel;
+  previousAvailable = ens160Available;
   const uint16_t bars[4] = { GREEN, YELLOW, ORANGE, RED };
   int level = co2Level();
   for (int i = 0; i < 4; i++)
@@ -1902,11 +1864,13 @@ void drawCo2Bar()
 /* 绘制仪表盘静态 UI（边框、标签等） */
 void drawStaticUI()
 {
+  prevHour = prevMin = prevSec = -1;
+  lastHumidityText[0] = lastTemperatureText[0] = lastCo2Text[0] = '\0';
   gfx->fillScreen(BLACK);
 
   // 右上角星期几（英文，右对齐；未联网时留空，联网后由 updateClock 补画）
   struct tm t;
-  if (getLocalTime(&t)) drawWeekday(t.tm_wday);
+  if (getLocalTime(&t, 0)) drawWeekday(t.tm_wday);
 
   // 时间区：未同步显示 Connecting（水平居中）
   if (!timeSynced)
@@ -1938,98 +1902,73 @@ void drawStaticUI()
   gfx->setCursor(180 - tw / 2, 175);
   gfx->print("CO2");
 
-  drawCo2Bar();   // 空气质量等级色条（当前段高亮）
+  drawCo2Bar(true);   // 换页后强制重建色条
   updateWifiStatus(true);
 }
 
-/* 更新仪表盘数据数值 */
+/* 各数值有独立布局与缓存，变化时提交完整小块；禁止逐字带背景覆盖。 */
 void drawValues()
 {
-  char buf[16];
-  int tw;
-
-  gfx->setFont(&Orbitron_Bold_20);
-  gfx->setTextColor(WHITE, BLACK);
-
-  // 清除旧的数值区域
-  gfx->fillRect(10, 182, 105, 30, BLACK);   // 湿度（左下）
-  gfx->fillRect(130, 120, 100, 30, BLACK);  // 温度（右上）
-  gfx->fillRect(128, 182, 108, 30, BLACK);  // 二氧化碳（右下）
-
-  // 湿度（湿度框中心 60，水平居中）
-  sprintf(buf, "%.0f%%", hum);
-  tw = textWidth(buf);
-  gfx->setCursor(60 - tw / 2, 200);
-  gfx->print(buf);
-
-  // 温度（温度框中心 180，水平居中）：数值 + 度数符号 ° + C
+  char value[16];
+  if (isfinite(hum)) snprintf(value, sizeof(value), "%.0f%%", hum);
+  else snprintf(value, sizeof(value), "--%%");
+  if (strcmp(value, lastHumidityText) != 0)
   {
-    char tmp[10];
-    sprintf(tmp, "%.1f", temp);              // 数值部分，如 "25.5"
-    int wNum = textWidth(tmp);
-    const int degW = 8;                       // 度数圆圈占位宽（含两侧间距）
-    int wC = textWidth("C");
-    int x0 = 180 - (wNum + degW + wC) / 2;
-
-    gfx->setCursor(x0, 140);
-    gfx->print(tmp);
-
-    // 字体不含 ° 字形，手绘小圆圈作为度数符号（位于数值右上、C 之前）
-    gfx->fillCircle(x0 + wNum + degW / 2, 128, 2, WHITE);
-
-    gfx->setCursor(x0 + wNum + degW, 140);
-    gfx->print("C");
+    fbox::Surface tile{displayTile, 118, 38}; tile.clear();
+    const GFXfont& font = fbox::bounds(Orbitron_Bold_20, value).width() <= 114
+                         ? Orbitron_Bold_20 : Orbitron_Bold_16;
+    fbox::centered(tile, font, value, 23, WHITE);
+    presentTile(tile, 1, 178);
+    snprintf(lastHumidityText, sizeof(lastHumidityText), "%s", value);
   }
 
-  // eCO2（CO2 框中心 180，水平居中）：预热期间显示 Preheating（灰色）
-  if (!sensorReady)
+  if (isfinite(temp)) snprintf(value, sizeof(value), "%.1f", temp);
+  else snprintf(value, sizeof(value), "--.-");
+  if (strcmp(value, lastTemperatureText) != 0)
   {
-    gfx->setFont(&Orbitron_Bold_10);
-    gfx->setTextColor(GRAY, BLACK);
-    const char* s = "Preheating";
-    tw = textWidth(s);
-    gfx->setCursor(180 - tw / 2, 200);
-    gfx->print(s);
-    gfx->setTextColor(WHITE, BLACK);
-    gfx->setFont(&Orbitron_Bold_20);
+    fbox::Surface tile{displayTile, 118, 38}; tile.clear();
+    const GFXfont& font = fbox::bounds(Orbitron_Bold_20, value).width() + 8 +
+                         fbox::bounds(Orbitron_Bold_20, "C").width() <= 114
+                         ? Orbitron_Bold_20 : Orbitron_Bold_16;
+    fbox::temperature(tile, font, value, 21);
+    presentTile(tile, 121, 119);
+    snprintf(lastTemperatureText, sizeof(lastTemperatureText), "%s", value);
   }
-  else if (!ens160Available)
+
+  char co2Text[24];
+  if (!sensorReady) snprintf(co2Text, sizeof(co2Text), "Preheating");
+  else if (!ens160Available) snprintf(co2Text, sizeof(co2Text), "No Sensor");
+  else snprintf(co2Text, sizeof(co2Text), "%u ppm", (unsigned)eco2);
+  if (strcmp(co2Text, lastCo2Text) != 0)
   {
-    gfx->setFont(&Orbitron_Bold_10);
-    gfx->setTextColor(GRAY, BLACK);
-    const char* s = "No Sensor";
-    tw = textWidth(s);
-    gfx->setCursor(180 - tw / 2, 200);
-    gfx->print(s);
-    gfx->setTextColor(WHITE, BLACK);
-    gfx->setFont(&Orbitron_Bold_20);
+    fbox::Surface tile{displayTile, 118, 38}; tile.clear();
+    if (!sensorReady || !ens160Available)
+      fbox::centered(tile, Orbitron_Bold_10, co2Text, 23, GRAY);
+    else
+    {
+      snprintf(value, sizeof(value), "%u", (unsigned)eco2);
+      fbox::valueUnit(tile, Orbitron_Bold_16, value, Orbitron_Bold_10, "ppm", 5, 23, WHITE);
+    }
+    presentTile(tile, 121, 178);
+    snprintf(lastCo2Text, sizeof(lastCo2Text), "%s", co2Text);
   }
-  else
-  {
-    // 数值与单位分开排版（-38）：原整串 "%dppm" 里数字与单位只隔 1px，看起来像单位压住数字。
-    // 改为 16pt 数字 + 10pt 小字单位，中间固定留 4px，整组在 CO2 格内水平居中。
-    gfx->setFont(&Orbitron_Bold_16);   // 16pt：最长 "5000" 约 56px，20pt 会顶到格子边
-    sprintf(buf, "%d", eco2);
-    int wNum  = textWidth(buf);
-
-    gfx->setFont(&Orbitron_Bold_10);
-    int wUnit = textWidth("ppm");
-    const int CO2_GAP = 4;
-    int x0 = 180 - (wNum + CO2_GAP + wUnit) / 2;
-
-    gfx->setFont(&Orbitron_Bold_16);
-    gfx->setCursor(x0, 200);
-    gfx->print(buf);
-
-    gfx->setFont(&Orbitron_Bold_10);
-    gfx->setCursor(x0 + wNum + CO2_GAP, 200);   // 两个字体光标 y 都是基线，单位自然与数字底对齐
-    gfx->print("ppm");
-
-    drawCo2Bar();   // 等级变化时刷新色条高亮
-  }
+  drawCo2Bar();
 }
 
 /* ============================ 番茄钟 ============================ */
+
+/* 重建独立的环形区域；后续只提交新进度附近 8x8 脏块，保留中心文字。 */
+void drawDial(float progress, float previous = -1.0f)
+{
+  fbox::Surface tile{displayTile, 8, 8};
+  for (int y = 8; y < 232; y += 8)
+    for (int x = 8; x < 232; x += 8)
+      if (fbox::dialTileDirty(x, y, previous, progress))
+      {
+        fbox::dialRegion(tile, x, y, progress);
+        presentTile(tile, x + rotOffsetX, y);
+      }
+}
 
 /* 绘制番茄钟 UI（圆盘、刻度、标签） */
 void drawTopLabel(const char* s, uint16_t color);   // 前向声明（定义在本函数之后）
@@ -2038,25 +1977,7 @@ void drawPomodoroUI()
 {
   gfx->fillScreen(BLACK);
 
-  int cx = 120 + rotOffsetX;
-  int cy = 120;
-  int r  = 110;  // 圈到屏边留白 10px（≈1.0mm，0.097mm/px）；再大就会压到屏幕边缘
-
-  gfx->drawCircle(cx, cy, r, WHITE);
-
-  // 60 个分钟刻度线
-  for (int i = 0; i < 60; i++)
-  {
-    float a = i * 6.28318 / 60;
-
-    gfx->drawLine(
-      cx + cos(a) * (r - 4),
-      cy + sin(a) * (r - 4),
-      cx + cos(a) * (r - 12),
-      cy + sin(a) * (r - 12),
-      GRAY
-    );
-  }
+  drawDial(0.0f);
 
   // 顶部标签：30 分钟为 FOCUS，5 分钟为 BREAK（按实测宽度居中，见 drawTopLabel）
   drawTopLabel(pomoIsFocus ? "FOCUS" : "BREAK", WHITE);
@@ -2069,33 +1990,15 @@ void drawPomodoroUI()
   gfx->print(FW_TAG);
 }
 
-/* 顶部居中标签：按 getTextBounds 实测宽度居中；超宽则降到 10pt，
- * 再把结果夹在可见窗口内（左右各留 20px），作为异常宽度的兜底。 */
-void drawTopLabel(const char* s, uint16_t color)
+/* 标签块先恢复该区域的圆盘背景，再覆盖文字，避免擦掉附近刻度。 */
+void drawTopLabel(const char* value, uint16_t color)
 {
-  const int CX   = 120 + rotOffsetX;    // 屏中心（旋转 3 已由 rotOffsetX 补偿到可见区中心）
-  const int SAFE = 170;                 // 16pt 允许的最大宽度，超出降 10pt
-
-  int16_t  x1 = 0, y1 = 0;
-  uint16_t w = 0, h = 0;
-
-  gfx->setFont(&Orbitron_Bold_16);
-  gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  if ((int)w > SAFE)                    // 16pt 放不下，降到 10pt 再测
-  {
-    gfx->setFont(&Orbitron_Bold_10);
-    gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  }
-
-  int x = CX - (int)w / 2 - x1;         // 减 x1：扣除字模左边界偏移，才是真正居中
-  const int LEFT  = 20 + rotOffsetX;    // 可见窗口左缘 + 20px
-  const int RIGHT = 220 + rotOffsetX;   // 可见窗口右缘 - 20px
-  if (x < LEFT)              x = LEFT;
-  if (x + (int)w > RIGHT)    x = RIGHT - (int)w;
-
-  gfx->setTextColor(color);
-  gfx->setCursor(x, 60);
-  gfx->print(s);
+  fbox::Surface tile{displayTile, 180, 30};
+  fbox::dialRegion(tile, 30, 40, prevAngle / fbox::kTau);
+  const GFXfont& font = fbox::bounds(Orbitron_Bold_16, value).width() <= 170
+                       ? Orbitron_Bold_16 : Orbitron_Bold_10;
+  fbox::centered(tile, font, value, 20, color);
+  presentTile(tile, 30 + rotOffsetX, 40);
 }
 
 /* 启动番茄钟：设置旋转/偏移、时长、类型并绘制 UI */
@@ -2123,41 +2026,13 @@ void startPomodoro(int minutes, uint8_t rot, bool isFocus)
   lastTilt = millis();
 }
 
-/* 绘制进度弧（双线，从 start 到 end） */
-void drawArc(float start, float end)
+/* 动态状态行同样离屏绘制。整个小块包含背景，清理旧点数不闪黑。 */
+void drawPomoStatus(const char* value, const GFXfont& font, uint16_t color)
 {
-  int cx = 120 + rotOffsetX;
-  int cy = 120;
-  int r  = 110;  // 圈到屏边留白 10px（≈1.0mm，0.097mm/px）；再大就会压到屏幕边缘
-
-  for (float a = start; a < end; a += 0.02)
-  {
-    gfx->drawLine(
-      cx + cos(a) * r, cy + sin(a) * r,
-      cx + cos(a + 0.02) * r, cy + sin(a + 0.02) * r,
-      ORANGE
-    );
-
-    gfx->drawLine(
-      cx + cos(a) * (r - 3), cy + sin(a) * (r - 3),
-      cx + cos(a + 0.02) * (r - 3), cy + sin(a + 0.02) * (r - 3),
-      ORANGE
-    );
-  }
-}
-
-/* 计算中间时间的居中 X 坐标（MM:SS 关于圆心对称，冒号居中） */
-void pomoTimePos(int minutes, int& minX, int& colX, int& secX)
-{
-  int cx = 120 + rotOffsetX;
-  gfx->setFont(&Orbitron_Bold_40);
-  int wMM = textWidth("00");
-  int wCol = textWidth(":");
-  const int GAP = 6;
-  const int minuteWidth = textWidth(minutes >= 100 ? "000" : "00");
-  colX = cx - wCol / 2 + (minuteWidth - wMM) / 2;
-  minX = colX - GAP - minuteWidth;
-  secX = colX + wCol + GAP;
+  fbox::Surface tile{displayTile, 120, 26};
+  fbox::dialRegion(tile, 60, 166, prevAngle / fbox::kTau);
+  fbox::centered(tile, font, value, 19, color);
+  presentTile(tile, 60 + rotOffsetX, 166);
 }
 
 /* 结束后的超时计时：在 Running 位置显示橙色 MM:SS */
@@ -2172,14 +2047,9 @@ void drawOvertime()
   char buf[12];
   sprintf(buf, "%02d:%02d", m, s);
 
-  int cx = 120 + rotOffsetX;
-  gfx->setFont(&Orbitron_Bold_16);
-  int tw = textWidth(buf);
-
-  gfx->fillRect(cx - 50, 170, 100, 25, BLACK);
-  gfx->setTextColor(ORANGE);
-  gfx->setCursor(cx - tw / 2, 185);
-  gfx->print(buf);
+  const GFXfont& font = fbox::bounds(Orbitron_Bold_16, buf).width() <= 116
+                       ? Orbitron_Bold_16 : Orbitron_Bold_10;
+  drawPomoStatus(buf, font, ORANGE);
 }
 
 /* 结束提醒：滴-滴 等 滴-滴 循环 + 橙色同节奏闪烁（非阻塞） */
@@ -2193,8 +2063,6 @@ void pomoEndAlert()
   {
     alertState = 0;
     alertNext  = millis();
-    gfx->fillRect(70 + rotOffsetX, 170, 100, 25, BLACK);   // 清除 Running 文字与点
-    gfx->fillRect(60 + rotOffsetX, 45, 120, 18, BLACK);    // 清除顶部 FOCUS/BREAK 标签
 
     // 顶部显示 "Timed out"（橙色，超宽自动降字号并按安全区居中）
     drawTopLabel("Timed out", ORANGE);
@@ -2256,27 +2124,19 @@ void updatePomodoro()
   const float angle = progress * 6.28318f;
   if (angle > prevAngle)
   {
-    drawArc(prevAngle - 1.5708f, angle - 1.5708f);
+    drawDial(progress, prevAngle / fbox::kTau);
     prevAngle = angle;
   }
 
   if (minutes != pMin || seconds != pSec)
   {
-    int minX, colX, secX;
-    pomoTimePos(minutes, minX, colX, secX);
-    // 清除完整时间区，覆盖 100:00 -> 99:59 时位置变化，不碰圆盘边界。
-    gfx->fillRect(28 + rotOffsetX, 104, 186, 40, BLACK);
-    gfx->setFont(&Orbitron_Bold_40);
-    gfx->setTextColor(WHITE);
-    char buf[4]; // 最大分钟数 180，加上终止符共四字节。
-    snprintf(buf, sizeof(buf), "%02d", minutes);
-    gfx->setCursor(minX, 140);
-    gfx->print(buf);
-    gfx->setCursor(colX, 140);
-    gfx->print(":");
-    snprintf(buf, sizeof(buf), "%02d", seconds);
-    gfx->setCursor(secX, 140);
-    gfx->print(buf);
+    char value[12];
+    snprintf(value, sizeof(value), "%02d:%02d", minutes, seconds);
+    fbox::Surface tile{displayTile, 192, 48};
+    // 恢复整个局部背景，不能用黑矩形抹去旁边的刻度或进度环。
+    fbox::dialRegion(tile, 24, 100, progress);
+    fbox::timeText(tile, Orbitron_Bold_40, value, 40, WHITE);
+    presentTile(tile, 24 + rotOffsetX, 100);
     pMin = minutes;
     pSec = seconds;
   }
@@ -2298,13 +2158,7 @@ void updatePomodoro()
     for (int i = 0; i < runningDots; i++) runBuf[7 + i] = '.';
     runBuf[7 + runningDots] = 0;
 
-    int cx = 120 + rotOffsetX;
-    gfx->setFont(&Orbitron_Bold_10);
-    int tw = textWidth(runBuf);
-
-    gfx->fillRect(cx - 50, 170, 100, 25, BLACK);
-    gfx->setCursor(cx - tw / 2, 185);
-    gfx->print(runBuf);
+    drawPomoStatus(runBuf, Orbitron_Bold_10, WHITE);
 
     runningDots++;
     if (runningDots > 3) runningDots = 0;
