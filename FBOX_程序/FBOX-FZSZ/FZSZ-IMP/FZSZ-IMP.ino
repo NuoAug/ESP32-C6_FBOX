@@ -5,7 +5,7 @@
  *   仪表盘：NTP 时钟 + 星期、AHT21 温湿度、ENS160 CO₂、天气（IP 定位 + 天气 API）
  *   番茄钟：专注 30 分钟 / 休息 5 分钟，结束后 "Timed out" + 橙色超时计时
  *   灯效：  WS2812 自动/固定颜色 + 亮度；无源蜂鸣器提醒
- *   Web：   配置页可改 WiFi、番茄钟时长、灯效、设备名（存 NVS，重启生效）
+ *   控制： BLE 系统配对 / USB CDC 共用 JSON 协议配置 WiFi、番茄钟和灯效
  *
  * 使用
  *   竖立正放        → 仪表盘
@@ -13,8 +13,7 @@
  *   右翻（<-30°）   → 休息 5 分钟，画面自动转正
  *   稳定回正 0.5 秒 → 返回仪表盘
  *   屏幕朝上/下平放 → 暂停翻转判定，不会误切换
- *   网页：浏览器打开 http://Clock.local/ 或设备 IP（Basic 认证 admin/配置密钥）；
- *         连不上 WiFi 时开热点 FlipClock-Setup，连上后访问 http://192.168.4.1/ 重新配网
+ *   屏幕稳定朝上 3 秒开放蓝牙，未连接 90 秒关闭；USB 可随时配置。
  *
  * 硬件：ESP32-C6 + ST7789(240x240) + AHT21 + ENS160 + BMI160 + WS2812
  *   I2C SDA=GPIO2 SCL=GPIO1 | SPI MOSI=6 SCK=7 CS=14 DC=15 RST=21 BL=22
@@ -33,10 +32,10 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
-#include <WebServer.h>
+#include "ControlHooks.h"
 #include <ESPmDNS.h>
 #include <math.h>
-#include <mbedtls/base64.h>
+
 #include "time.h"
 #include "esp_task_wdt.h"
 #include "esp_system.h"
@@ -51,7 +50,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP49"
+#define FW_TAG "IMP50"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -87,13 +86,8 @@
 /* ============================ WiFi / NTP ============================ */
 const char* ntpServer = "pool.ntp.org";
 
-/* 默认 WiFi 凭据：首次烧录时写入 NVS，之后掉电不丢；可在此增删组 */
-const char* DEFAULT_SSIDS[] = { "諾", "D207", "WDF😨" };
-const char* DEFAULT_PASSWORDS[] = { "Nuo_Aug0814", "Qwe123456", "KSKBLZDJD" };
-const int   DEFAULT_WIFI_COUNT  = 3;
-
-/* 高德 Web 服务 API Key：首次烧录写入 NVS，之后掉电不丢；可在 Web 配置页修改 */
-const char* DEFAULT_AMAP_KEY = "dda6715e5283a1be0534b2a66ca703a8";
+// New devices are provisioned over authenticated BLE or physical USB; no embedded secrets.
+const char* DEFAULT_AMAP_KEY = "";
 
 /* 兜底城市编码：IP 定位全部失败时使用（厦门 350200），保证天气功能仍可用 */
 const char* FALLBACK_ADCODE = "350200";
@@ -249,24 +243,19 @@ float    temp = 0;
 float    hum  = 0;
 uint16_t eco2 = 400;
 
-/* 实时倾斜角度（度）：checkTilt() 中更新，供 Web 配置页右上角加速度/倾斜角度显示 */
+/* 实时倾斜角度（度）：checkTilt() 中更新，供 App 遥测显示 */
 float    gPitch = 0;   // 俯仰角（前倾/后倾）
 float    gRoll  = 0;   // 横滚角（左右倾斜）
 
-/* ============================ 配置热点兜底 ============================ */
-const char* AP_SSID = "FlipClock-Setup";  // 连不上 WiFi 时的临时配置热点名
-bool apMode = false;                       // 是否处于配置热点模式
-unsigned long lastWifiReconnect = 0;       // 断线重连节流时间戳（距上次重连至少 10s）
+/* ============================ 后台 WiFi 连接 ============================ */
 bool wifiEverConnected = false;            // 本次上电是否成功连上过（掉线重连失败时不再永久切热点）
 bool mdnsStarted = false;                  // mDNS 只注册一次（重复 MDNS.begin 会失败）
 
-// WiFi 阻塞式连接 + 扫描前置（可见组优先，信号降序）
+// App 配置的 WiFi 凭据，由后台连接状态机逐组尝试。
 String cfgSSID[5], cfgPass[5];             // NVS 中已配置的凭据（connectWiFi 启动时读入）
 int    cfgCnt = 0;                         // 配置条数
-int    visibleIdx[5];                      // 扫描前置：当前可见的配置组下标（按信号降序）
-int    visibleRssi[5];                     // 与 visibleIdx 对应的信号强度
 
-static int textWidth(const char* s);       // 前向声明：供 drawWifiCard 提前使用（定义在下方）
+static int textWidth(const char* s);       // 前向声明：供后续绘制函数使用（定义在下方）
 
 /* ============================ 天气 ============================ */
 char wName[16] = "--";
@@ -290,6 +279,7 @@ static char lastCo2Text[24] = "";
 /** 将完整局部图像一次传输，屏幕不经历“先清黑再逐字绘制”的空白阶段。 */
 void presentTile(fbox::Surface& tile, int x, int y)
 {
+  controlTile(tile.pixels, tile.width, tile.height, x, y);
   gfx->draw16bitRGBBitmap(x, y, tile.pixels, tile.width, tile.height);
 }
 
@@ -342,7 +332,7 @@ int breakMinutes = 5;             // 右倾休息时长（分钟）
 bool pomoIsFocus = true;          // 当前番茄钟类型
 
 char hostname[32] = "Clock";  // mDNS 主机名（浏览器访问地址）
-char accessKey[24] = "123456"; // Web 配置页访问口令（Basic Auth，用户名 admin）
+
 char amapKey[48] = "";         // 高德 Web 服务 API Key（定位 + 天气）
 
 /* 指示灯配置（NVS "led"）：mode 0=自动（空气质量/番茄钟）1=固定颜色 */
@@ -350,16 +340,15 @@ uint8_t ledMode = 0;
 uint8_t ledR = 0, ledG = 0, ledB = 0;
 uint8_t ledBri = 120;            // 亮度 0-255（与原来 rgb.setBrightness(120) 一致）
 
-WebServer server(80);             // 内置 Web 配置服务
 
 /* ============================ 工具函数 ============================ */
 
 /* eCO2(ppm) → 空气质量等级 0~3 */
 int co2Level()
 {
-  if (eco2 < 800)  return 0;
-  if (eco2 < 1200) return 1;
-  if (eco2 < 1800) return 2;
+  if (controlCo2() < 800)  return 0;
+  if (controlCo2() < 1200) return 1;
+  if (controlCo2() < 1800) return 2;
   return 3;
 }
 
@@ -425,11 +414,6 @@ void loadConfig()
     ph.putString("host", "Clock");
   String h = ph.getString("host", "Clock");
   h.toCharArray(hostname, sizeof(hostname));
-  // Web 配置访问口令（无记录则写入默认值）
-  if (!ph.isKey("akey"))
-    ph.putString("akey", "123456");
-  String ak = ph.getString("akey", "123456");
-  ak.toCharArray(accessKey, sizeof(accessKey));
   // 高德 Web 服务 API Key（无记录则写入默认占位值）
   if (!ph.isKey("amap"))
     ph.putString("amap", DEFAULT_AMAP_KEY);
@@ -478,193 +462,8 @@ void applyLedConfig()
   }
 }
 
-/* 全屏 WiFi 连接进度卡片：标题 + 尝试进度 + 状态（逐步刷新，让用户看到配对到哪一步） */
-void drawWifiCard(int i, int total, const char* state) {
-  gfx->fillScreen(BLACK);
-
-  gfx->setFont(&Orbitron_Bold_16);
-  gfx->setTextColor(ORANGE);
-  int tw = textWidth("WiFi Connecting");
-  gfx->setCursor(120 - tw / 2, 90);
-  gfx->print("WiFi Connecting");
-
-  if (i >= 0) {
-    char buf[48];
-    snprintf(buf, sizeof(buf), "[%d/%d] %s", i + 1, total, cfgSSID[i].c_str());
-    gfx->setFont(&Orbitron_Bold_10);
-    gfx->setTextColor(WHITE);
-    tw = textWidth(buf);
-    gfx->setCursor(120 - tw / 2, 125);
-    gfx->print(buf);
-  }
-
-  const char* msg;
-  uint16_t col;
-  if (!strcmp(state, "connected")) { msg = "Connected";    col = GREEN; }
-  else if (!strcmp(state, "failed"))  { msg = "Failed";     col = RED; }
-  else if (!strcmp(state, "timeout")) { msg = "Timeout";    col = ORANGE; }
-  else { msg = "Connecting..."; col = YELLOW; }
-  gfx->setFont(&Orbitron_Bold_10);
-  gfx->setTextColor(col);
-  tw = textWidth(msg);
-  gfx->setCursor(120 - tw / 2, 155);
-  gfx->print(msg);
-}
-
-/* 尝试第 i 组配置，最多等 waitMs；期间每 200ms 刷新屏幕进度；成功返回 true */
-bool wifiTryGroup(int i, int total, int waitMs) {
-  WiFi.disconnect();  // 重置驱动状态，确保连续 begin 时每组都能干净重连
-                      // 注意：勿用 disconnect(true,true)——wifioff 会关闭射频，重新开启需约 1s 校准，
-                      // 会把连接窗口吃光，导致"只有第一组能连上"
-  delay(120);
-  WiFi.begin(cfgSSID[i].c_str(), cfgPass[i].c_str());
-  drawWifiCard(i, total, "connecting");
-  unsigned long t = millis();
-  while (millis() - t < (unsigned long)waitMs) {
-    wl_status_t st = WiFi.status();
-    if (st == WL_CONNECTED) {
-      Serial.printf("WiFi 已连接第 %d/%d 组: %s\n", i + 1, total, cfgSSID[i].c_str());
-      drawWifiCard(i, total, "connected");
-      return true;
-    }
-    if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) {
-      // 明确失败（密码错 / SSID 不存在）立即返回，不等满超时
-      Serial.printf("第 %d/%d 组失败（%s）: %s\n", i + 1, total, wifiStatusName(st), cfgSSID[i].c_str());
-      drawWifiCard(i, total, "failed");
-      return false;
-    }
-    // WL_IDLE_STATUS / WL_DISCONNECTED 是 WPA2 认证与 DHCP 期间的正常中间态，不能误判失败，交给超时兜底
-    delay(200);
-    drawWifiCard(i, total, "connecting");  // 逐步刷新屏幕，显示配对进行中
-  }
-  Serial.printf("第 %d/%d 组超时: %s\n", i + 1, total, cfgSSID[i].c_str());
-  drawWifiCard(i, total, "timeout");
-  return false;
-}
-
-/* 扫描前置：同步扫描一次（show_hidden=true 可发现隐藏网络），把当前可见的已配置热点
-   按信号降序写入 visibleIdx。返回可见组数量；扫描失败返回 -1（调用方改走盲试兜底） */
-int buildVisibleList() {
-  WiFi.scanDelete();  // 清理可能残留的旧扫描结果
-  int n = WiFi.scanNetworks(false, true, false, 150);  // 同步扫描，含隐藏网络，每信道 150ms
-  if (n < 0) {
-    Serial.println("扫描失败，改为按配置顺序盲试");
-    return -1;
-  }
-  Serial.printf("扫描完成：发现 %d 个热点\n", n);
-
-  int cnt = 0;
-  for (int i = 0; i < cfgCnt && cnt < 5; i++) {
-    if (cfgSSID[i].length() == 0) continue;
-    for (int j = 0; j < n; j++) {
-      if (WiFi.SSID(j) != cfgSSID[i]) continue;
-      if (WiFi.RSSI(j) < -85) continue;  // 信号过弱直接跳过，避免无谓连接尝试
-      int rssi = WiFi.RSSI(j);
-      int pos = cnt;  // 插入排序：按 RSSI 降序
-      while (pos > 0 && visibleRssi[pos - 1] < rssi) {
-        visibleIdx[pos] = visibleIdx[pos - 1];
-        visibleRssi[pos] = visibleRssi[pos - 1];
-        pos--;
-      }
-      visibleIdx[pos] = i;
-      visibleRssi[pos] = rssi;
-      cnt++;
-      break;
-    }
-  }
-  WiFi.scanDelete();  // 释放扫描结果
-
-  if (cnt > 0) {
-    Serial.printf("可见已配置热点 %d 个（按信号降序）：\n", cnt);
-    for (int k = 0; k < cnt; k++)
-      Serial.printf("  [%d] %s  %d dBm\n", k + 1, cfgSSID[visibleIdx[k]].c_str(), visibleRssi[k]);
-  } else {
-    Serial.println("无可见的已配置 WiFi");
-  }
-  return cnt;
-}
-
-/* 连接 WiFi（阻塞式 + 扫描前置 + 屏幕逐步刷新）：载入凭据，只连当前可见组，连上即停；
-   全部失败 → 开启配置热点（常开），进入时钟界面 + 后台持续重连 */
-void connectWiFi()
-{
-  WiFi.setHostname(hostname);    // 主机名（影响 DHCP 名与 mDNS）
-
-  Preferences prefs;
-  prefs.begin("wifi", false);
-
-  // 首次启动：把默认凭据写入 NVS
-  if (!prefs.isKey("cnt"))
-  {
-    prefs.putInt("cnt", DEFAULT_WIFI_COUNT);
-    for (int i = 0; i < DEFAULT_WIFI_COUNT; i++)
-    {
-      char k1[16], k2[16];
-      sprintf(k1, "ssid%d", i);
-      sprintf(k2, "pass%d", i);
-      prefs.putString(k1, DEFAULT_SSIDS[i]);
-      prefs.putString(k2, DEFAULT_PASSWORDS[i]);
-    }
-  }
-
-  cfgCnt = prefs.getInt("cnt", 0);
-  if (cfgCnt > 5) cfgCnt = 5;
-  for (int i = 0; i < cfgCnt; i++)
-  {
-    char k1[16], k2[16];
-    sprintf(k1, "ssid%d", i);
-    sprintf(k2, "pass%d", i);
-    cfgSSID[i] = prefs.getString(k1, "");
-    cfgPass[i] = prefs.getString(k2, "");
-  }
-  prefs.end();
-
-  drawWifiCard(-1, cfgCnt, "start");  // 屏幕显示 "WiFi Connecting"
-
-  // 扫描前置：只连当前可见的组，不可见组零等待跳过
-  int nVis = buildVisibleList();
-
-  unsigned long t0 = millis();  // 连接预算从扫描完成后起算
-
-  if (nVis > 0) {
-    // 扫描成功且有可见组：按信号降序逐个连接，每组最多 2 秒，总预算 5 秒
-    for (int k = 0; k < nVis; k++) {
-      long remain = 5000 - (long)(millis() - t0);
-      if (remain <= 0) break;
-      int gi = visibleIdx[k];
-      if (wifiTryGroup(gi, cfgCnt, (int)min(2000L, remain))) {
-        onWifiConnected();  // 连接成功：注册 mDNS + NTP，恢复时钟界面
-        return;
-      }
-    }
-  } else {
-    // 扫描失败/无可见组兜底：按配置顺序盲试，每组 2 秒保证 WPA2 认证+DCHP 有足够时间
-    for (int i = 0; i < cfgCnt; i++) {
-      if (cfgSSID[i].length() == 0) continue;
-      long remain = 5000 - (long)(millis() - t0);
-      if (remain <= 0) break;
-      if (wifiTryGroup(i, cfgCnt, (int)min(2000L, remain))) {
-        onWifiConnected();
-        return;
-      }
-    }
-  }
-
-  // 未连上：分两种情况
-  // ① 本次上电后曾连上过 → 只是暂时掉线，保持 STA 模式等下一轮重连
-  //    （原实现直接切 WiFi.mode(WIFI_AP) 且 apMode 永不恢复，一次瞬时掉线就让设备永久脱离家里 WiFi）
-  // ② 从未连上（开机就没网）→ 开配置热点，并在后台每 30s 用已存凭据重连
-  if (wifiEverConnected)
-  {
-    Serial.printf("[WiFi] 重连失败（%s），保持 STA 模式，10s 后再试\n", wifiStatusName(WiFi.status()));
-    return;
-  }
-
-  apMode = true;
-  openAp();
-  Serial.println("WiFi 连接失败：开启配置热点，后台每 30s 尝试重连");
-  Serial.println("请连接该热点后访问 http://192.168.4.1/ 配置 WiFi");
-}
+/** Start networking without a blocking setup screen. */
+void connectWiFi() { WiFi.mode(WIFI_STA); WiFi.setHostname(hostname); }
 
 /* WiFi 状态码转可读名称（用于串口日志） */
 const char* wifiStatusName(wl_status_t st) {
@@ -687,13 +486,12 @@ void onWifiConnected()
   if (!mdnsStarted)           // mDNS 重复 begin 会失败，整机只注册一次
   {
     MDNS.begin(hostname);
-    MDNS.addService("http", "tcp", 80);
+
     mdnsStarted = true;
   }
 
   Serial.print("WiFi 已连接  IP: ");
   Serial.println(WiFi.localIP());
-  Serial.println("Web 配置页: http://" + WiFi.localIP().toString() + "/  或 http://" + String(hostname) + ".local/");
 
   // 中国时区东八区，偏移 8 小时
   configTime(8 * 3600, 0, ntpServer);
@@ -701,6 +499,7 @@ void onWifiConnected()
 
 /* 运行中重连：不扫描、不绘屏、不等待；每轮只推进一个连接步骤。
  * 开机仍使用 connectWiFi，运行中轮询已经载入的凭据，不改变当前显示模式。 */
+bool wifiConnecting = false;
 void pollWifiReconnect()
 {
   static bool offline = false;
@@ -714,7 +513,8 @@ void pollWifiReconnect()
 
   if (WiFi.status() == WL_CONNECTED)
   {
-    if (offline) onWifiConnected();
+    wifiConnecting = false;
+    if (offline) { onWifiConnected(); weatherDirty = true; }
     offline = false;
     roundEnded = false;
     phase = 0;
@@ -724,10 +524,11 @@ void pollWifiReconnect()
   if (!offline)
   {
     offline = true;
-    offlineSince = now;
+    offlineSince = now - (wifiEverConnected ? 0 : 10000UL);
+    weatherDirty = true;
     return;
   }
-  if (now - offlineSince < 10000UL) return;
+  if (!cfgCnt || now - offlineSince < 10000UL) return;
   if (roundEnded && now - roundEndedAt < 10000UL) return;
 
   if (phase == 0)
@@ -751,6 +552,7 @@ void pollWifiReconnect()
     if (now - phaseAt < 120UL) return;
     Serial.printf("[WiFi] 后台重连第 %d/%d 组\n", nextGroup + 1, cfgCnt);
     WiFi.begin(cfgSSID[nextGroup].c_str(), cfgPass[nextGroup].c_str());
+    wifiConnecting = true;
     phaseAt = now;
     phase = 2;
     return;
@@ -759,53 +561,13 @@ void pollWifiReconnect()
   if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ||
       now - phaseAt >= 2000UL)
   {
+    wifiConnecting = false;
+    WiFi.disconnect();
     ++nextGroup;
     phase = 0;
   }
 }
 
-/* 全部失败：开启配置热点，连上后访问 http://192.168.4.1 重新配置 WiFi */
-void openAp()
-{
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID);
-  apMode = true;
-  rgb.setPixelColor(0, 0, 0, 255);   // 蓝色常亮：提示进入配置热点模式
-  rgb.show();
-  Serial.print("配置热点 SSID: ");
-  Serial.println(AP_SSID);
-  Serial.println("请连接该热点后访问 http://192.168.4.1/");
-}
-
-/* 配置热点模式：屏幕显示热点名与访问地址（字体仅 ASCII，故用英文提示） */
-void drawApHint()
-{
-  gfx->fillScreen(BLACK);
-
-  gfx->setFont(&Orbitron_Bold_20);
-  gfx->setTextColor(ORANGE);
-  int tw = textWidth("SETUP");
-  gfx->setCursor(120 - tw / 2, 80);
-  gfx->print("SETUP");
-
-  gfx->setFont(&Orbitron_Bold_10);
-  gfx->setTextColor(WHITE);
-  const char* apLine = "WiFi: FlipClock-Setup";
-  tw = textWidth(apLine);
-  gfx->setCursor(120 - tw / 2, 125);
-  gfx->print(apLine);
-
-  gfx->setFont(&Orbitron_Bold_10);
-  gfx->setTextColor(GRAY);
-  const char* ipLine = "http://192.168.4.1";
-  tw = textWidth(ipLine);
-  gfx->setCursor(120 - tw / 2, 150);
-  gfx->print(ipLine);
-}
-
-/* -------- 天气：JSON 解析与代码映射 -------- */
-
-/* 从 JSON 文本中提取字符串值（如 "weather":"阴"、"adcode":"110000"） */
 static String jsonStr(const String& s, const char* key)
 {
   String pat = "\"" + String(key) + "\":\"";
@@ -948,14 +710,12 @@ void fetchWeather()
 
 /* 独立天气任务：联网后拉取定位+天气并每 30 分钟刷新。
  * 放到独立 FreeRTOS 任务里运行，同步 HTTPS 阻塞只发生在本任务，不再冻结 loop，
- * 从而保证开机后 Web 配置页立即可用；重试退避与月配额保护仍保留在 amapGet 内。
- * 与 loop 共享少量显示数据（脏读无害），NVS 写入与 Web 保存偶发并发概率极低，可接受。 */
+ * 网络请求不阻塞控制协议；重试退避与月配额保护保留在 amapGet 内。
+ * App 保存配置后通过确认重启应用，天气任务期间不修改 API Key。 */
 void weatherTask(void* pv)
 {
   // 等 WiFi 连上再开始（最多等 20 秒；超时则进入固定间隔循环，稍后自动重试）
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000)
-    vTaskDelay(pdMS_TO_TICKS(500));
+  while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
 
   for (;;)
   {
@@ -989,391 +749,17 @@ void weatherTask(void* pv)
       }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(WEATHER_INTERVAL));   // 每 30 分钟刷新一次
-  }
-}
-
-/* ============================ Web 配置 ============================ */
-
-/* 计算 base64（用于 Basic Auth 凭据校验） */
-String base64Encode(const String& s)
-{
-  unsigned char out[96];
-  size_t olen = 0;
-  if (mbedtls_base64_encode(out, sizeof(out), &olen,
-                            (const unsigned char*)s.c_str(), s.length()) != 0)
-    return "";
-  return String((char*)out, olen);
-}
-
-/* 校验请求的 Basic Auth 头；空口令视为关闭鉴权 */
-bool webAuthOK()
-{
-  if (accessKey[0] == '\0') return true;
-  String expected = "Basic " + base64Encode("admin:" + String(accessKey));
-  return server.header("Authorization") == expected;
-}
-
-/* HTML 特殊字符转义，防止注入 */
-String htmlEscape(String s)
-{
-  s.replace("&", "&amp;");
-  s.replace("<", "&lt;");
-  s.replace(">", "&gt;");
-  s.replace("\"", "&quot;");
-  s.replace("'", "&#39;");
-  return s;
-}
-
-/* 清理 mDNS 主机名：仅保留 a-z 0-9 -，转小写；空则用默认 */
-String sanitizeHostname(String s)
-{
-  String r = "";
-  for (unsigned i = 0; i < s.length() && r.length() < 31; i++)
-  {
-    char c = s.charAt(i);
-    if (c >= 'A' && c <= 'Z') c += 32;
-    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
-      r += c;
-  }
-  if (r.length() == 0) r = "Clock";
-  return r;
-}
-
-/* 生成中文配置页 */
-void handleRoot()
-{
-  if (!webAuthOK())
-  {
-    server.sendHeader("WWW-Authenticate", "Basic realm=\"FlipClock Config\"");
-    server.send(401, "text/plain", "401 Unauthorized");
-    return;
-  }
-
-  Preferences p;
-  p.begin("wifi", false);
-  int cnt = p.getInt("cnt", 0);
-
-  char ledHex[8];                       // 指示灯颜色选择器的初始值
-  sprintf(ledHex, "#%02X%02X%02X", ledR, ledG, ledB);
-
-  String html = "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
-    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>翻转时钟 · 配置</title><style>"
-    ":root{--bg:#faf7f1;--bg-2:#f3ede2;--fg:#3b3025;--muted:#8a7d6b;--line:#ece4d3;--line-soft:#e3d9c4;--card:#fffdf9;--green:#d97706;--green-2:#b45309;--green-soft:rgba(217,119,6,.15);--glow:#f6e9d4}"
-    "*{box-sizing:border-box}html,body{margin:0;padding:0}"
-    "body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:radial-gradient(900px 460px at 15% -10%,var(--glow) 0%,transparent 60%),radial-gradient(800px 460px at 105% 108%,var(--glow) 0%,transparent 55%),var(--bg);color:var(--fg);min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:18px 20px;line-height:1.5}"
-    ".wrap{width:100%;max-width:1912px;margin:auto 0;flex:none;display:flex;flex-direction:column}"
-    ".top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;flex:none}"
-    "h1{font-size:20px;margin:0 0 4px}"
-    ".sub{color:var(--muted);font-size:12.5px;margin:0}"
-    ".gyro{display:flex;align-items:center;gap:9px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:8px 14px;font-size:12.5px;color:var(--fg);box-shadow:0 10px 24px -22px rgba(59,48,37,.55)}"
-    ".gyro .gyro-label{color:var(--muted);font-weight:600}"
-    ".gyro .gyro-vals{display:flex;align-items:center;gap:7px;color:var(--muted)}"
-    ".gyro b{color:var(--green-2);font-weight:700;font-variant-numeric:tabular-nums;min-width:38px;display:inline-block;text-align:right}"
-    ".gyro .sep{color:var(--line-soft)}"
-    ".right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}"
-    ".flash-btn{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:#ef4444;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:8px 14px;cursor:pointer;box-shadow:0 10px 24px -22px rgba(59,48,37,.55)}"
-    ".flash-btn:hover{color:#fff;background:#ef4444;border-color:#ef4444}"
-    "form{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(360px,5fr) minmax(400px,7fr);gap:18px;align-items:stretch}"
-    ".col{display:flex;flex-direction:column;gap:14px;min-width:0;min-height:0}"
-    ".col-left .card{flex:1 1 0}"
-    ".card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;box-shadow:0 12px 30px -26px rgba(59,48,37,.6)}"
-    ".card h2{font-size:15px;margin:0 0 4px;font-weight:700;display:flex;align-items:center;gap:9px;flex:none}"
-    ".card h2 .bar{width:7px;height:16px;border-radius:4px;background:var(--green);flex:none}"
-    ".card .lead{font-size:12px;color:var(--muted);margin:0 0 14px;line-height:1.5;flex:none}"
-    ".cb{flex:1 1 auto;display:flex;flex-direction:column;justify-content:center;gap:10px;min-height:0}"
-    "label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}"
-    "input{width:100%;padding:11px 12px;box-sizing:border-box;border:1px solid var(--line-soft);border-radius:9px;background:var(--card);color:var(--fg);font-size:15px}"
-    "input:focus{outline:none;border-color:var(--green-2);box-shadow:0 0 0 3px var(--green-soft)}"
-    ".grid{display:flex;gap:12px}.grid>div{flex:1;min-width:0}"
-    ".urlrow{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);background:var(--bg-2);border:1px dashed var(--line);border-radius:9px;padding:8px 12px;word-break:break-all}"
-    ".urlrow b{color:var(--green-2);font-weight:600}"
-    ".copy-btn{margin-left:auto;flex:none;display:inline-flex;align-items:center;font-size:12px;font-weight:600;color:var(--green-2);background:transparent;border:1px solid var(--green-2);padding:4px 10px;border-radius:7px;cursor:pointer;white-space:nowrap}"
-    ".keywrap{position:relative}.keywrap input{padding-right:46px}"
-    ".eye{position:absolute;top:50%;right:8px;transform:translateY(-50%);width:32px;height:32px;border:0;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center}.eye svg{width:18px;height:18px}"
-    ".card-wifi{flex:1 1 0}"
-    ".wlist{display:flex;flex-direction:column;gap:11px;flex:1 1 auto;min-height:0}"
-    ".wrow{border:1px solid var(--line);border-radius:12px;padding:13px 15px;background:var(--bg-2);flex:1 1 0;min-height:0;display:flex;flex-direction:column;justify-content:center}"
-    ".whead{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex:none}"
-    ".whead .ttl{font-weight:650;font-size:13px}"
-    ".db{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:5px 13px;cursor:pointer;font-size:12.5px;font-weight:600}"
-    ".db:hover{color:#ef4444;border-color:#ef4444;background:rgba(239,68,68,.08)}"
-    ".wgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:none}.wgrid>div{min-width:0}"
-    ".save{background:linear-gradient(135deg,#d97706,#f59e0b);color:#fff;border:0;border-radius:12px;padding:14px;font-size:16px;font-weight:700;cursor:pointer;letter-spacing:.3px;flex:none}"
-    "@media (max-width:760px){.top{flex-direction:column}form{grid-template-columns:1fr;align-items:start}.col-left .card{flex:none}.wrow{flex:none}}"
-    ".mv{position:fixed;inset:0;background:rgba(59,48,37,.35);display:none;align-items:center;justify-content:center;padding:20px;z-index:10}"
-    ".mv.on{display:flex}"
-    ".mb{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;max-width:340px;width:100%;text-align:center}"
-    ".mb h3{margin:0 0 8px;font-size:16px}"
-    ".mb p{color:var(--muted);margin:0 0 18px;font-size:13.5px}"
-    ".act{display:flex;gap:10px}.act button{flex:1;border:0;border-radius:10px;padding:11px;font-weight:600;cursor:pointer;font-size:14px}"
-    ".ok{background:#ef4444;color:#fff}.cc{background:var(--bg);color:var(--fg);border:1px solid var(--line)}"
-    "</style></head><body><div class='wrap'>"
-    "<div class='top'><div><h1>翻转时钟 · 配置</h1></div>"
-    "<div class='right'><div class='gyro' title='陀螺仪+加速度计互补滤波实时姿态'><span class='gyro-label'>姿态</span>"
-    "<span class='gyro-vals'><b id='gPitch'>--</b>° 俯仰<span class='sep'>·</span><b id='gRoll'>--</b>° 横滚</span></div>"
-    "<button type='button' class='flash-btn' onclick='doReboot()'>重启</button></div></div>"
-    "<form method='post' action='/save'><div class='col col-left'>"
-    "<section class='card'><h2><span class='bar'></span>设备网址（mDNS）</h2><p class='lead'>浏览器访问 http://&lt;设备名&gt;.local/ 打开本页，保存后重启生效。</p><div class='cb'>"
-    "<div class='urlrow'>当前：<b id='urlNow'>http://" + String(hostname) + ".local/</b><button type='button' class='copy-btn' id='copyLink' onclick='copyLink()'>复制</button></div>"
-    "<div><label>设备名称（仅字母 / 数字 / 连字符）</label><input name='host' value='" + String(hostname) + "'></div>"
-    "</div></section>"
-    "<section class='card'><h2><span class='bar'></span>访问口令</h2><p class='lead'>用户名固定 admin（默认 123456），留空不修改。</p><div class='cb'>"
-    "<div><label>新口令</label><div class='keywrap'><input name='newkey' id='nk' type='password' placeholder='留空不修改'>"
-    "<button type='button' class='eye' aria-label='显示口令' onclick='toggleKey()'><svg viewBox='0 0 24 24' fill='none'><path d='M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z' stroke='currentColor' stroke-width='2'/><circle cx='12' cy='12' r='2.8' fill='currentColor'/></svg></button></div></div>"
-    "<label style='display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);margin-top:10px'><input type='checkbox' name='clearkey' value='1' style='width:auto'> 清除口令（改为免密访问）</label>"
-    "</div></section>"
-    "<section class='card'><h2><span class='bar'></span>番茄钟时长（分钟）</h2><p class='lead'>左倾启动「专注」，右倾启动「休息」。</p><div class='cb'>"
-    "<div class='grid'><div><label>专注 FOCUS</label><input name='focus' type='number' min='1' max='180' value='" + String(focusMinutes) + "'></div>"
-    "<div><label>休息 BREAK</label><input name='break' type='number' min='1' max='60' value='" + String(breakMinutes) + "'></div></div>"
-    "</div></section>"
-    "<section class='card'><h2><span class='bar'></span>指示灯</h2><p class='lead'>自动：随空气质量呼吸/闪烁、番茄钟彩虹；固定：常亮指定颜色。修改立即生效，与「保存并重启」无关。</p><div class='cb'>"
-    "<div class='grid'><div><label>模式</label><select id='ledmode' style='width:100%;padding:11px 12px;border:1px solid var(--line-soft);border-radius:9px;background:var(--card);color:var(--fg);font-size:15px;box-sizing:border-box'>"
-    "<option value='0'" + String(ledMode == 0 ? " selected" : "") + ">自动（状态指示）</option>"
-    "<option value='1'" + String(ledMode == 1 ? " selected" : "") + ">固定颜色</option></select></div>"
-    "<div><label>颜色</label><input type='color' id='ledcolor' value='" + String(ledHex) + "' style='padding:3px;height:44px'></div></div>"
-    "<div><label>亮度：<b id='ledbriVal'>" + String(ledBri) + "</b>/255</label>"
-    "<input type='range' id='ledbri' min='0' max='255' value='" + String(ledBri) + "' style='padding:0;border:0;background:transparent;box-shadow:none' oninput=\"document.getElementById('ledbriVal').textContent=this.value\"></div>"
-    "<button type='button' class='db' id='ledApply' style='align-self:flex-start;padding:8px 18px' onclick='applyLed()'>应用</button>"
-    "</div></section>"
-    "<section class='card'><h2><span class='bar'></span>天气 API Key</h2><p class='lead'>用于 IP 定位与天气查询，留空则不请求天气。</p><div class='cb'>"
-    "<div><label>天气 API Key</label><input name='amap' value='" + htmlEscape(String(amapKey)) + "' placeholder='您的KEY'></div>"
-    "</div></section>"
-    "</div><div class='col'>"
-    "<section class='card card-wifi'><h2><span class='bar'></span>WiFi 凭据</h2><div class='cb'><div class='wlist'>";
-
-  for (int i = 0; i < 5; i++)
-  {
-    char k1[16], k2[16];
-    sprintf(k1, "ssid%d", i);
-    sprintf(k2, "pass%d", i);
-    String ssid = (i < cnt) ? htmlEscape(p.getString(k1, "")) : "";
-    String pass = (i < cnt) ? htmlEscape(p.getString(k2, "")) : "";
-    html += "<div class='wrow' id='row" + String(i) + "'>"
-          "<div class='whead'><span class='ttl'>第 " + String(i + 1) + " 组</span>"
-          "<button type='button' class='db' onclick='askDel(" + String(i) + ")'>删除</button></div>"
-          "<div class='wgrid'><div><label>SSID</label>"
-          "<input name='ssid" + String(i) + "' value='" + ssid + "'></div>"
-          "<div><label>密码</label>"
-          "<div class='keywrap'><input name='pass" + String(i) + "' id='pw" + String(i) + "' type='password' value='" + pass + "'><button type='button' class='eye' aria-label='显示密码' onclick='togglePw(" + String(i) + ")'><svg viewBox='0 0 24 24' fill='none'><path d='M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z' stroke='currentColor' stroke-width='2'/><circle cx='12' cy='12' r='2.8' fill='currentColor'/></svg></button></div></div></div>"
-          "</div>";
-  }
-  p.end();
-
-  html += "</div></div></section></div><button type='submit' class='save'>保存并重启</button></form></div>"
-    "<div class='mv' id='mv'><div class='mb'><h3>确认删除</h3>"
-    "<p id='mt'>确定要删除该组吗？</p><div class='act'>"
-    "<button type='button' class='cc' onclick='cancelDel()'>取消</button>"
-    "<button type='button' class='ok' onclick='okDel()'>确认删除</button>"
-    "</div></div></div>"
-    "<script>"
-    "var _d=-1;"
-    "function toggleKey(){var p=document.getElementById('nk');p.type=(p.type==='password')?'text':'password';}"
-    "function togglePw(i){var p=document.getElementById('pw'+i);p.type=(p.type==='password')?'text':'password';}"
-    "function copyLink(){var u=document.getElementById('urlNow').innerText;function d(){var b=document.getElementById('copyLink');b.textContent='已复制';setTimeout(function(){b.textContent='复制';},1600);}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(d,d);}else{var t=document.createElement('textarea');t.value=u;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(t);d();}}"
-    "function askDel(i){_d=i;document.getElementById('mt').innerText='确定要清空第 '+(i+1)+' 组吗？';document.getElementById('mv').classList.add('on');}"
-    "function okDel(){if(_d>=0){document.getElementById('ssid'+_d).value='';document.getElementById('pass'+_d).value='';}document.getElementById('mv').classList.remove('on');}"
-    "function cancelDel(){document.getElementById('mv').classList.remove('on');}"
-    "function updateGyro(){fetch('/gyro',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){document.getElementById('gPitch').textContent=d.pitch.toFixed(1);document.getElementById('gRoll').textContent=d.roll.toFixed(1);});}"
-    "function applyLed(){"
-    "var m=document.getElementById('ledmode').value;"
-    "var c=document.getElementById('ledcolor').value;"
-    "var br=document.getElementById('ledbri').value;"
-    "var r=parseInt(c.substr(1,2),16),g=parseInt(c.substr(3,2),16),b=parseInt(c.substr(5,2),16);"
-    "fetch('/led?mode='+m+'&r='+r+'&g='+g+'&b='+b+'&bri='+br,{cache:'no-store'})"
-    ".then(function(x){return x.json();})"
-    ".then(function(d){var t=document.getElementById('ledApply');t.textContent='已应用';setTimeout(function(){t.textContent='应用';},1500);})"
-    ".catch(function(){alert('下发失败，请检查网络');});}"
-    "setInterval(updateGyro,500);updateGyro();"
-    "function doReboot(){if(!confirm('确定要重启设备吗？'))return;fetch('/reboot',{cache:'no-store'});}"
-    "</script></body></html>";
-
-  server.send(200, "text/html", html);
-}
-
-/* 处理配置提交：写回 NVS 后重启设备 */
-void handleSave()
-{
-  if (!webAuthOK())
-  {
-    server.sendHeader("WWW-Authenticate", "Basic realm=\"FlipClock Config\"");
-    server.send(401, "text/plain", "401 Unauthorized");
-    return;
-  }
-
-  // 校验番茄时长（非法则保留原值）
-  int f = server.arg("focus").toInt();
-  int b = server.arg("break").toInt();
-  if (f < 1 || f > 180) f = focusMinutes;
-  if (b < 1 || b > 60)  b = breakMinutes;
-  focusMinutes = f;
-  breakMinutes = b;
-
-  Preferences pp;
-  pp.begin("pomo", false);
-  pp.putInt("focus", focusMinutes);
-  pp.putInt("break", breakMinutes);
-  pp.end();
-
-  // mDNS 主机名（清理后写入 NVS）
-  String h = sanitizeHostname(server.arg("host"));
-  h.toCharArray(hostname, sizeof(hostname));
-  Preferences ps;
-  ps.begin("sys", false);
-  ps.putString("host", hostname);
-  // 访问口令：勾选清除 → 设空（关闭鉴权）；否则非空则更新（留空保持原口令）
-  if (server.hasArg("clearkey"))
-  {
-    accessKey[0] = '\0';
-    ps.putString("akey", accessKey);
-  }
-  else
-  {
-    String nk = server.arg("newkey");
-    if (nk.length() > 0 && nk.length() < (int)sizeof(accessKey))
-    {
-      nk.toCharArray(accessKey, sizeof(accessKey));
-      ps.putString("akey", accessKey);
+    uint32_t waitMs = weatherStale || wIcon < 0 ? 60000UL : WEATHER_INTERVAL;
+    for (uint32_t elapsed = 0; elapsed < waitMs; elapsed += 500) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      if (WiFi.status() != WL_CONNECTED) {
+        while (WiFi.status() != WL_CONNECTED) vTaskDelay(pdMS_TO_TICKS(500));
+        break;
+      }
     }
   }
-  // 高德 API Key：非空则更新（留空保持原 Key）
-  String am = server.arg("amap");
-  am.trim();
-  if (am.length() > 0 && am.length() < (int)sizeof(amapKey))
-  {
-    am.toCharArray(amapKey, sizeof(amapKey));
-    ps.putString("amap", amapKey);
-  }
-  ps.end();
-
-  // 重建 WiFi 凭据列表
-  Preferences pw;
-  pw.begin("wifi", false);
-
-  String ssids[5], passes[5];
-  int newCnt = 0;
-  for (int i = 0; i < 5; i++)
-  {
-    String ssid = server.arg("ssid" + String(i));
-    String pass = server.arg("pass" + String(i));
-    ssid.trim();
-    if (ssid.length() > 0 && newCnt < 5)
-    {
-      ssids[newCnt] = ssid;
-      passes[newCnt] = pass;
-      newCnt++;
-    }
-  }
-
-  pw.putInt("cnt", newCnt);
-  for (int i = 0; i < 5; i++)
-  {
-    char k1[16], k2[16];
-    sprintf(k1, "ssid%d", i);
-    sprintf(k2, "pass%d", i);
-    if (i < newCnt)
-    {
-      pw.putString(k1, ssids[i]);
-      pw.putString(k2, passes[i]);
-    }
-    else
-    {
-      pw.remove(k1);
-      pw.remove(k2);
-    }
-  }
-  pw.end();
-
-  String html = "<!DOCTYPE html><html><head><meta charset='utf-8'></head>"
-    "<body style='font-family:system-ui;color:#3b3025;background:#faf7f1;padding:20px'>"
-    "<p>设置已保存，重启中…请稍后重新登录。</p></body></html>";
-  server.send(200, "text/html", html);
-
-  delay(1500);
-  ESP.restart();
 }
 
-/* 返回实时倾斜角度（JSON）：供 Web 配置页右上角加速度/倾斜角度显示 */
-void handleGyro()
-{
-  if (!webAuthOK())
-  {
-    server.sendHeader("WWW-Authenticate", "Basic realm=\"FlipClock Config\"");
-    server.send(401, "text/plain", "401 Unauthorized");
-    return;
-  }
-  String json = "{\"pitch\":" + String(gPitch, 1) + ",\"roll\":" + String(gRoll, 1) + "}";
-  server.send(200, "application/json", json);
-}
-
-/* 重启设备（Web 配置页「重启」按钮调用） */
-void handleReboot()
-{
-  if (!webAuthOK())
-  {
-    server.sendHeader("WWW-Authenticate", "Basic realm=\"FlipClock Config\"");
-    server.send(401, "text/plain", "401 Unauthorized");
-    return;
-  }
-  server.send(200, "text/plain", "Rebooting...");
-  delay(200);
-  ESP.restart();
-}
-
-/* 指示灯控制：GET /led?mode=0|1&r=&g=&b=&bri= 立即生效并写入 NVS（不重启） */
-void handleLedSet()
-{
-  if (!webAuthOK())
-  {
-    server.sendHeader("WWW-Authenticate", "Basic realm=\"FlipClock Config\"");
-    server.send(401, "text/plain", "401 Unauthorized");
-    return;
-  }
-
-  if (server.hasArg("mode"))
-  {
-    ledMode = (server.arg("mode").toInt() == 1) ? 1 : 0;
-    if (server.hasArg("r")) ledR = (uint8_t)constrain(server.arg("r").toInt(), 0, 255);
-    if (server.hasArg("g")) ledG = (uint8_t)constrain(server.arg("g").toInt(), 0, 255);
-    if (server.hasArg("b")) ledB = (uint8_t)constrain(server.arg("b").toInt(), 0, 255);
-    if (server.hasArg("bri")) ledBri = (uint8_t)constrain(server.arg("bri").toInt(), 0, 255);
-
-    Preferences pl;
-    pl.begin("led", false);
-    pl.putInt("mode", ledMode);
-    pl.putInt("r", ledR);
-    pl.putInt("g", ledG);
-    pl.putInt("b", ledB);
-    pl.putInt("bri", ledBri);
-    pl.end();
-
-    applyLedConfig();
-    if (ledMode == 0) updateRGBDashboard();   // 切回自动：立即恢复状态灯效
-  }
-
-  String json = "{\"mode\":" + String(ledMode) +
-                ",\"r\":" + String(ledR) +
-                ",\"g\":" + String(ledG) +
-                ",\"b\":" + String(ledB) +
-                ",\"bri\":" + String(ledBri) + "}";
-  server.send(200, "application/json", json);
-}
-
-/* 注册路由并启动服务 */
-void initWebServer()
-{
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.on("/gyro", HTTP_GET, handleGyro);
-  server.on("/led", HTTP_GET, handleLedSet);
-  server.on("/reboot", HTTP_GET, handleReboot);
-  server.begin();
-}
-
-/* ============================ 传感器读取 ============================ */
-
-/* 检测 ENS160 是否在线：读取 PART_ID 寄存器（地址 0x00，值 0x0160） */
 bool ens160Detected()
 {
   Wire.beginTransmission(0x53);
@@ -1433,7 +819,7 @@ void readAir()
 /* 仪表盘模式：根据空气质量等级呼吸/闪烁 */
 void updateRGBDashboard()
 {
-  if (ledMode == 1) return;   // 固定颜色模式：不覆盖网页设定的颜色
+  if (ledMode == 1) return;   // 固定颜色模式：不覆盖 App 设定或预览的颜色
 
   int level = co2Level();
 
@@ -1503,7 +889,7 @@ void updateRGBDashboard()
 /* 番茄钟模式：彩虹旋转 */
 void updateRGBPomodoro()
 {
-  if (ledMode == 1) return;   // 固定颜色模式：不覆盖网页设定的颜色
+  if (ledMode == 1) return;   // 固定颜色模式：不覆盖 App 设定或预览的颜色
 
   static int hue = 0;
 
@@ -1533,45 +919,39 @@ static int textWidth(const char* s)
 
 /* 时钟主页左侧状态区：4 根阶梯柱表示 WiFi 信号，断线显示叉号。
  * 每秒采样、低通平滑，阈值回落保留 3dB 滞回；番茄钟页不绘制。 */
+/** The status strip alone animates while WiFi association is in progress. */
 void updateWifiStatus(bool force = false)
 {
-  static uint32_t lastSample = 0;
-  static bool wasConnected = false;
-  static float filteredRssi = -100;
-  static int level = 0;
-  static int drawnLevel = -1;
-  static bool drawnConnected = false;
-  if (!dashboardMode || apMode) return;
-  const uint32_t now = millis();
-  if (!force && now - lastSample < 1000UL) return;
-  lastSample = now;
-  const bool connected = WiFi.status() == WL_CONNECTED;
-  if (connected)
-  {
-    const int rssi = WiFi.RSSI();
-    filteredRssi = wasConnected ? filteredRssi * 0.75f + rssi * 0.25f : rssi;
-    const int thresholds[3] = {-80, -70, -60};
-    if (!wasConnected) level = 1;
-    while (level < 4 && filteredRssi >= thresholds[level - 1]) ++level;
-    while (level > 1 && filteredRssi < thresholds[level - 2] - 3) --level;
+  static uint32_t last = 0; static float filtered = -100; static int level = 0;
+  static bool previousWifi = false;
+  if (!dashboardMode || (!force && millis()-last < 150)) return;
+  last = millis();
+  bool online = WiFi.status() == WL_CONNECTED;
+  if (online) {
+    filtered = previousWifi ? filtered*.9f + WiFi.RSSI()*.1f : WiFi.RSSI();
+    const int thresholds[] = {-80,-70,-60}; if (!previousWifi) level=1;
+    while (level<4 && filtered>=thresholds[level-1]) ++level;
+    while (level>1 && filtered<thresholds[level-2]-3) --level;
+  } else level=0;
+  previousWifi=online;
+  fbox::Surface tile{displayTile,56,20}; tile.clear();
+  if (wifiConnecting && !online) {
+    int phase=(millis()/150)%8;
+    for(int i=0;i<8;++i) {
+      float a=i*0.785398f; int x=14+int(cosf(a)*6), y=9+int(sinf(a)*6);
+      for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx) tile.put(x+dx,y+dy,i==phase?WHITE:GRAY);
+    }
+  } else {
+    for(int i=0;i<4;++i) for(int y=16-(4+i*3);y<16;++y)
+      for(int x=2+i*5;x<5+i*5;++x) tile.put(x,y,online&&i<level?WHITE:GRAY);
+    if(!online) for(int i=0;i<5;++i) {tile.put(24+i,10+i,GRAY);tile.put(28-i,10+i,GRAY);}
   }
-  else level = 0;
-  wasConnected = connected;
-  if (!force && level == drawnLevel && connected == drawnConnected) return;
-  drawnLevel = level;
-  drawnConnected = connected;
-  gfx->fillRect(8, 64, 30, 20, BLACK);
-  for (int i = 0; i < 4; ++i)
-  {
-    const int height = 4 + i * 3;
-    gfx->fillRect(10 + i * 5, 80 - height, 3, height,
-                  connected && i < level ? WHITE : GRAY);
+  if(controlConnected()) {
+    for(int y=2;y<17;++y) tile.put(40,y,WHITE);
+    for(int i=0;i<7;++i) {tile.put(36+i,5+i,WHITE);tile.put(36+i,13-i,WHITE);}
+    for(int i=0;i<5;++i) {tile.put(40+i,2+i,WHITE);tile.put(40+i,16-i,WHITE);}
   }
-  if (!connected)
-  {
-    gfx->drawLine(30, 74, 35, 79, GRAY);
-    gfx->drawLine(30, 79, 35, 74, GRAY);
-  }
+  presentTile(tile,8,74); // 10 px lower than IMP49, approximately 1 mm on this panel.
 }
 
 /* 在右上角显示英文星期几（右对齐，右边距 10px） */
@@ -1694,7 +1074,7 @@ void drawWeatherIcon(int x, int y)
     if (getLocalTime(&t)) night = (t.tm_hour < 6 || t.tm_hour >= 18);
   }
 
-  switch (wIcon)
+  switch (controlWeatherIcon())
   {
     case WI_SUN:
       if (night) wiMoon(x + 17, y + 15, 8);
@@ -1796,12 +1176,11 @@ void drawWeather()
   gfx->fillRect(0, WBOX_Y + 1, WBOX_W, WBOX_H - 1, BLACK);  // 避开 y=WBOX_Y 顶部分隔线
 
   // 联网未完成 → 联网中；已尝试但无任何有效数据 → 无服务
-  if (!weatherTried) { weatherStatus("Connecting"); return; }
-  if (wIcon < 0)     { weatherStatus("No Service"); return; }
+  if (controlWeatherIcon() < 0) { weatherStatus(weatherTried ? "No data" : "Waiting"); return; }
 
   // 天气名由天气任务写入、本函数读取，先拷贝到局部缓冲，避免跨任务显示窗读被写撕裂
   char name[16];
-  strncpy(name, wName, sizeof(name) - 1);
+  strncpy(name, controlWeatherName(), sizeof(name) - 1);
   name[sizeof(name) - 1] = 0;
 
   gfx->setFont(&Orbitron_Bold_16);
@@ -1821,7 +1200,7 @@ void drawWeather()
   gfx->print(name);
 
   // 最近一次拉取失败：继续显示旧数据，右下角标注最后更新时间（灰色小字）
-  if (weatherStale)
+  if (weatherStale || WiFi.status() != WL_CONNECTED)
   {
     char tbuf[12];
     if (lastWeatherOK > 0)
@@ -1839,7 +1218,7 @@ void drawWeather()
     gfx->setFont(&Orbitron_Bold_10);
     gfx->setTextColor(GRAY);
     int w = textWidth(tbuf);
-    gfx->setCursor(WBOX_W - w - 4, WBOX_Y + WBOX_H - 12);
+    gfx->setCursor(WBOX_W - w - 4, WBOX_Y + WBOX_H - 3);
     gfx->print(tbuf);
   }
 }
@@ -1858,7 +1237,7 @@ void drawCo2Bar(bool force = false)
   const uint16_t bars[4] = { GREEN, YELLOW, ORANGE, RED };
   int level = co2Level();
   for (int i = 0; i < 4; i++)
-    gfx->fillRect(i * 60, 220, 60, 12, (ens160Available && i == level) ? bars[i] : dimColor(bars[i]));
+    gfx->fillRect(i * 60, 220, 60, 12, ((ens160Available || controlDebugActive()) && i == level) ? bars[i] : dimColor(bars[i]));
 }
 
 /* 绘制仪表盘静态 UI（边框、标签等） */
@@ -1871,15 +1250,16 @@ void drawStaticUI()
   // 右上角星期几（英文，右对齐；未联网时留空，联网后由 updateClock 补画）
   struct tm t;
   if (getLocalTime(&t, 0)) drawWeekday(t.tm_wday);
+  else { gfx->setFont(&Orbitron_Bold_16); gfx->setTextColor(GRAY); gfx->setCursor(207, 80); gfx->print("--"); }
 
   // 时间区：未同步显示 Connecting（水平居中）
   if (!timeSynced)
   {
     gfx->setFont(&Orbitron_Bold_20);
     gfx->setTextColor(GRAY);
-    int tw = textWidth("Connecting");
+    int tw = textWidth("--:--:--");
     gfx->setCursor(120 - tw / 2, 42);
-    gfx->print("Connecting");
+    gfx->print("--:--:--");
   }
 
   gfx->drawLine(0, 95, 240, 95, WHITE);
@@ -1936,17 +1316,17 @@ void drawValues()
   }
 
   char co2Text[24];
-  if (!sensorReady) snprintf(co2Text, sizeof(co2Text), "Preheating");
-  else if (!ens160Available) snprintf(co2Text, sizeof(co2Text), "No Sensor");
-  else snprintf(co2Text, sizeof(co2Text), "%u ppm", (unsigned)eco2);
+  if (!sensorReady && !controlDebugActive()) snprintf(co2Text, sizeof(co2Text), "Preheating");
+  else if (!ens160Available && !controlDebugActive()) snprintf(co2Text, sizeof(co2Text), "No Sensor");
+  else snprintf(co2Text, sizeof(co2Text), "%u ppm", (unsigned)controlCo2());
   if (strcmp(co2Text, lastCo2Text) != 0)
   {
     fbox::Surface tile{displayTile, 118, 38}; tile.clear();
-    if (!sensorReady || !ens160Available)
+    if ((!sensorReady || !ens160Available) && !controlDebugActive())
       fbox::centered(tile, Orbitron_Bold_10, co2Text, 23, GRAY);
     else
     {
-      snprintf(value, sizeof(value), "%u", (unsigned)eco2);
+      snprintf(value, sizeof(value), "%u", (unsigned)controlCo2());
       fbox::valueUnit(tile, Orbitron_Bold_16, value, Orbitron_Bold_10, "ppm", 5, 23, WHITE);
     }
     presentTile(tile, 121, 178);
@@ -2189,11 +1569,13 @@ void checkTilt()
 
   if (!readImuRaw())
   {
+    controlImu(false, 0);
     uprightReturn.reset(); // 不能把读取失败期间累计为“稳定回正”。
     return;
   }
 
   // 原始轴向，不做整体取反：正位 ay≈-1g
+  controlImu(true, dt);
   float ax = imu[0];
   float ay = imu[1];
   float az = imu[2];
@@ -2235,8 +1617,8 @@ void checkTilt()
   if (rollF >  180.0f) rollF -= 360.0f;
   if (rollF < -180.0f) rollF += 360.0f;
 
-  gRoll  = rollF;      // Web 显示：融合后的横滚角（左右翻）
-  gPitch = pitchAccF;  // Web 显示：滤波后的俯仰角（前后翻）
+  gRoll  = rollF;      // App 遥测：融合后的横滚角（左右翻）
+  gPitch = pitchAccF;  // App 遥测：滤波后的俯仰角（前后翻）
 
   // 真正平放（屏幕朝上/下）→ 静音 CO2 报警蜂鸣（红灯仍闪烁）
   // 左右翻时 ax、ay 都接近 0，pitch 是无意义值，必须配合 lyingFlat 判断，否则左翻会误静音
@@ -2251,6 +1633,8 @@ void checkTilt()
   const bool upright = !lyingFlat && fabsf(rollF) < TILT_OFF &&
                        fabsf(pitchAccF) < TILT_OFF && fabsf(aNorm - 1.0f) < 0.25f;
   const bool returnReady = uprightReturn.update(now, !dashboardMode && upright);
+
+  if (controlDebugActive()) return;
 
   // 开机保护：先回到竖立正位（非平放且接近 0°）再启用倾斜切换，避免开机手持/斜放误入倒计时
   if (bootTiltGuard)
@@ -2313,7 +1697,7 @@ void checkReady()
   {
     sensorReady = true;
     readAir();
-    drawValues();
+    if (dashboardMode) drawValues();
   }
 
   if (sensorReady && timeSynced && weatherTried && !readyBeeped)
@@ -2348,6 +1732,9 @@ void applyScreenDefaults()
   gfx->fillScreen(BLACK);
   Serial.println("[SCREEN] defaults: VCOM 0x39, VRH 0x0C, BL 35%");
 }
+
+// All implementation above is available to the control dispatcher.
+#include "ControlPlane.h"
 
 void setup()
 {
@@ -2406,26 +1793,13 @@ void setup()
   calibrateGyro();              // 陀螺仪零偏校准（设备须静止，约 0.5s）
 
   loadConfig();                // 读取番茄钟时长等配置
+  controlInit();
   applyLedConfig();            // 应用指示灯模式/颜色/亮度
 
   connectWiFi();               // 联网 + NTP
 
-  initWebServer();             // 启动内置 Web 配置服务（配置热点模式下同样可用）
-
-  if (apMode)
-  {
-    drawApHint();              // 热点模式：屏幕显示热点名与访问地址
-  }
-  else
-  {
-    xTaskCreate(weatherTask, "weather", 16384, NULL, 1, NULL);  // 天气放独立任务，避免阻塞 Web 响应；栈加大以容纳 TLS 握手
-
-    drawStaticUI();            // 边框标签 + Connecting/Preheating 占位
-    readAir();
-    drawValues();              // 温度/湿度值 + CO2 区 Preheating
-
-    drawWeather();             // 天气框显示 Connecting（首次获取在独立天气任务中完成）
-  }
+  xTaskCreate(weatherTask, "weather", 16384, NULL, 1, NULL);
+  drawStaticUI(); readAir(); drawValues(); drawWeather();
 
   // 看门狗：网络请求阻塞等导致 loop 卡死时自动复位恢复（60s 无喂狗触发）
   // 长退避(5s+10s)下单次天气/定位最多约 30s，60s 超时留足余量
@@ -2446,52 +1820,10 @@ void loop()
 
   beepUpdate();           // 到点关断非阻塞蜂鸣
 
-  server.handleClient();   // 处理 Web 配置请求（配置热点模式下同样响应）
-
-  // 运行中重连不清屏、不阻塞翻转检测和当前页面刷新。
-  if (!apMode) pollWifiReconnect();
-
-  if (apMode)
-  {
-    // 配置热点后台重连：每 30s 用已存凭据直连一次（不扫描，避免干扰 AP），成功即重启回正常流程
-    if (cfgCnt > 0 && millis() - lastWifiReconnect > 30000)
-    {
-      lastWifiReconnect = millis();
-      for (int i = 0; i < cfgCnt; i++)
-      {
-        if (cfgSSID[i].length() == 0) continue;
-        WiFi.begin(cfgSSID[i].c_str(), cfgPass[i].c_str());   // AP 模式下 begin 会自动开 STA（AP_STA）
-        unsigned long t = millis();
-        while (millis() - t < 4000)
-        {
-          if (WiFi.status() == WL_CONNECTED)
-          {
-            Serial.println("[WiFi] 热点模式后台重连成功，重启进入正常流程");
-            delay(300);
-            ESP.restart();
-          }
-          server.handleClient();   // 等待期间继续响应配置页
-          delay(100);
-        }
-      }
-      Serial.println("[WiFi] 热点模式后台重连失败，30s 后再试");
-    }
-    delay(10);            // 配置热点模式：仅响应 Web 配置，不进入时钟/传感器流程
-    return;
-  }
+  pollWifiReconnect();
+  controlPoll();
 
   checkTilt();
-
-  // 番茄钟模式
-  if (pomoRunning)
-  {
-    updatePomodoro();
-    return;
-  }
-
-  // 仪表盘模式
-  updateClock();
-  updateWifiStatus();
 
   // 检测就绪状态（预热完成 → 显示值；全部就绪 → 蜂鸣）
   checkReady();
@@ -2501,10 +1833,24 @@ void loop()
   {
     lastSensor = millis();
     readAir();
-    drawValues();
+    if (dashboardMode) drawValues();
   }
 
-  // 天气在独立任务中更新；数据就绪时重绘天气框（不阻塞 Web 响应）
+
+  // 番茄钟模式
+  if (pomoRunning)
+  {
+    updatePomodoro();
+    controlOverlay();
+    delay(2);
+    return;
+  }
+
+  // 仪表盘模式
+  updateClock();
+  updateWifiStatus();
+
+  // 天气在独立任务中更新；数据就绪时重绘天气框（不阻塞控制协议）
   if (weatherDirty)
   {
     weatherDirty = false;
@@ -2512,6 +1858,7 @@ void loop()
   }
 
   updateRGBDashboard();
+  controlOverlay();
 
-  delay(10);   // 仪表盘模式轻量节流：降低 CPU 空转/功耗，不影响秒级刷新与 Web 响应
+  delay(10);   // 仪表盘模式轻量节流：降低 CPU 空转/功耗，不影响秒级刷新与控制协议
 }
