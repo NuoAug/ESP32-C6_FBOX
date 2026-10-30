@@ -11,7 +11,7 @@
  *   竖立正放        → 仪表盘
  *   左翻（>30°）    → 专注 30 分钟，画面自动转正
  *   右翻（<-30°）   → 休息 5 分钟，画面自动转正
- *   回正（<15°）    → 返回仪表盘
+ *   稳定回正 0.5 秒 → 返回仪表盘
  *   屏幕朝上/下平放 → 暂停翻转判定，不会误切换
  *   网页：浏览器打开 http://Clock.local/ 或设备 IP（Basic 认证 admin/配置密钥）；
  *         连不上 WiFi 时开热点 FlipClock-Setup，连上后访问 http://192.168.4.1/ 重新配网
@@ -45,11 +45,12 @@
 #include "Orbitron_Bold_20.h"
 #include "Orbitron_Bold_16.h"
 #include "Orbitron_Bold_10.h"
+#include "PomodoroLogic.h"
 
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP47"
+#define FW_TAG "IMP48"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -307,6 +308,7 @@ bool breatheDir = true;
 unsigned long lastTilt = 0;
 unsigned long lastTiltRead = 0;  // 上次读取 BMI160 的时刻（节流 I2C，避免 loop 全速轮询）
 bool buzzerMuted = false;        // CO2 报警静音（前倾约 90° 静音）
+fbox::StableUpright uprightReturn; // 连续有效回正样本满 500ms 才结束本轮
 bool bootTiltGuard = true;       // 开机倾斜保护：先放平一次再启用倾斜切换
 int  rotOffsetX = 0;             // 绘制 X 偏移：旋转 3 需 +80，其余为 0（见 setRotationFix）
 
@@ -1517,6 +1519,49 @@ static int textWidth(const char* s)
   return (int)w;
 }
 
+/* 时钟主页左侧状态区：4 根阶梯柱表示 WiFi 信号，断线显示叉号。
+ * 每秒采样、低通平滑，阈值回落保留 3dB 滞回；番茄钟页不绘制。 */
+void updateWifiStatus(bool force = false)
+{
+  static uint32_t lastSample = 0;
+  static bool wasConnected = false;
+  static float filteredRssi = -100;
+  static int level = 0;
+  static int drawnLevel = -1;
+  static bool drawnConnected = false;
+  if (!dashboardMode || apMode) return;
+  const uint32_t now = millis();
+  if (!force && now - lastSample < 1000UL) return;
+  lastSample = now;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected)
+  {
+    const int rssi = WiFi.RSSI();
+    filteredRssi = wasConnected ? filteredRssi * 0.75f + rssi * 0.25f : rssi;
+    const int thresholds[3] = {-80, -70, -60};
+    if (!wasConnected) level = 1;
+    while (level < 4 && filteredRssi >= thresholds[level - 1]) ++level;
+    while (level > 1 && filteredRssi < thresholds[level - 2] - 3) --level;
+  }
+  else level = 0;
+  wasConnected = connected;
+  if (!force && level == drawnLevel && connected == drawnConnected) return;
+  drawnLevel = level;
+  drawnConnected = connected;
+  gfx->fillRect(8, 64, 30, 20, BLACK);
+  for (int i = 0; i < 4; ++i)
+  {
+    const int height = 4 + i * 3;
+    gfx->fillRect(10 + i * 5, 80 - height, 3, height,
+                  connected && i < level ? WHITE : GRAY);
+  }
+  if (!connected)
+  {
+    gfx->drawLine(30, 74, 35, 79, GRAY);
+    gfx->drawLine(30, 79, 35, 74, GRAY);
+  }
+}
+
 /* 在右上角显示英文星期几（右对齐，右边距 10px） */
 void drawWeekday(int wday)
 {
@@ -1525,7 +1570,7 @@ void drawWeekday(int wday)
   gfx->setFont(&Orbitron_Bold_16);
   gfx->setTextColor(WHITE);
   int tw = textWidth(WD[wday]);
-  gfx->fillRect(0, 72, 240, 20, BLACK);
+  gfx->fillRect(104, 62, 136, 30, BLACK);
   gfx->setCursor(230 - tw, 80);
   gfx->print(WD[wday]);
 }
@@ -1894,6 +1939,7 @@ void drawStaticUI()
   gfx->print("CO2");
 
   drawCo2Bar();   // 空气质量等级色条（当前段高亮）
+  updateWifiStatus(true);
 }
 
 /* 更新仪表盘数据数值 */
@@ -2064,6 +2110,7 @@ void startPomodoro(int minutes, uint8_t rot, bool isFocus)
   pomoRunning    = true;
 
   pomoStart    = millis();
+  uprightReturn.reset();
   prevAngle    = 0;
   pomoEndAt    = 0;            // 复位超时计时
   prevOverSec  = -1;
@@ -2100,15 +2147,16 @@ void drawArc(float start, float end)
 }
 
 /* 计算中间时间的居中 X 坐标（MM:SS 关于圆心对称，冒号居中） */
-void pomoTimePos(int& minX, int& colX, int& secX)
+void pomoTimePos(int minutes, int& minX, int& colX, int& secX)
 {
   int cx = 120 + rotOffsetX;
   gfx->setFont(&Orbitron_Bold_40);
   int wMM = textWidth("00");
   int wCol = textWidth(":");
   const int GAP = 6;
-  colX = cx - wCol / 2;
-  minX = colX - GAP - wMM;
+  const int minuteWidth = textWidth(minutes >= 100 ? "000" : "00");
+  colX = cx - wCol / 2 + (minuteWidth - wMM) / 2;
+  minX = colX - GAP - minuteWidth;
   secX = colX + wCol + GAP;
 }
 
@@ -2157,7 +2205,7 @@ void pomoEndAlert()
 
   drawOvertime();                    // 刷新超时计时
 
-  if (millis() < alertNext) return;  // 未到切换时刻，维持现状
+  if ((int32_t)(millis() - alertNext) < 0) return;  // 未到切换时刻，维持现状
 
   switch (alertState)
   {
@@ -2198,56 +2246,47 @@ void pomoEndAlert()
 /* 更新番茄钟显示（进度、剩余时间、动画） */
 void updatePomodoro()
 {
-  int elapsed = (millis() - pomoStart) / 1000;
-  int remain  = pomoMinutes * 60 - elapsed;
+  const uint32_t now = millis();
+  const int remain = fbox::remainingSeconds(now, pomoStart, pomoMinutes);
+  const int minutes = remain / 60;
+  const int seconds = remain % 60;
 
-  // 计时结束：停在 00:00 持续提醒，直到主动回正
-  if (remain < 0)
+  // 计时到零的这一轮先补齐进度和 00:00，再启动提醒；不等待下一秒。
+  const float progress = 1.0f - (float)remain / (pomoMinutes * 60);
+  const float angle = progress * 6.28318f;
+  if (angle > prevAngle)
+  {
+    drawArc(prevAngle - 1.5708f, angle - 1.5708f);
+    prevAngle = angle;
+  }
+
+  if (minutes != pMin || seconds != pSec)
+  {
+    int minX, colX, secX;
+    pomoTimePos(minutes, minX, colX, secX);
+    // 清除完整时间区，覆盖 100:00 -> 99:59 时位置变化，不碰圆盘边界。
+    gfx->fillRect(28 + rotOffsetX, 104, 186, 40, BLACK);
+    gfx->setFont(&Orbitron_Bold_40);
+    gfx->setTextColor(WHITE);
+    char buf[4]; // 最大分钟数 180，加上终止符共四字节。
+    snprintf(buf, sizeof(buf), "%02d", minutes);
+    gfx->setCursor(minX, 140);
+    gfx->print(buf);
+    gfx->setCursor(colX, 140);
+    gfx->print(":");
+    snprintf(buf, sizeof(buf), "%02d", seconds);
+    gfx->setCursor(secX, 140);
+    gfx->print(buf);
+    pMin = minutes;
+    pSec = seconds;
+  }
+
+  if (remain == 0)
   {
     pomoEndAlert();
     return;
   }
-
   updateRGBPomodoro();
-
-  int min = remain / 60;
-  int sec = remain % 60;
-
-  float progress = 1.0 - (float)remain / (pomoMinutes * 60);
-  float angle    = progress * 6.28318;
-
-  drawArc(prevAngle - 1.5708, angle - 1.5708);
-  prevAngle = angle;
-
-  gfx->setFont(&Orbitron_Bold_40);
-  gfx->setTextColor(WHITE);
-
-  int minX, colX, secX;
-  pomoTimePos(minX, colX, secX);
-  int wMM = textWidth("00");
-
-  char buf[3];
-
-  if (min != pMin)
-  {
-    gfx->fillRect(minX, 100, wMM + 6, 45, BLACK);
-    sprintf(buf, "%02d", min);
-    gfx->setCursor(minX, 140);
-    gfx->print(buf);
-    pMin = min;
-  }
-
-  gfx->setCursor(colX, 140);
-  gfx->print(":");
-
-  if (sec != pSec)
-  {
-    gfx->fillRect(secX, 100, wMM + 6, 45, BLACK);
-    sprintf(buf, "%02d", sec);
-    gfx->setCursor(secX, 140);
-    gfx->print(buf);
-    pSec = sec;
-  }
 
   // 每 500ms 更新一次 "Running" 后的点数动画（整体水平居中）
   if (millis() - lastAnim > 500)
@@ -2294,7 +2333,11 @@ void checkTilt()
   lastTiltRead = now;
   if (dt > 0.05f) dt = 0.01f;            // 绘制/网络阻塞造成长间隔时钳位，避免单帧跳变
 
-  if (!readImuRaw()) return;   // 读取失败保留上次值，跳过本轮判断
+  if (!readImuRaw())
+  {
+    uprightReturn.reset(); // 不能把读取失败期间累计为“稳定回正”。
+    return;
+  }
 
   // 原始轴向，不做整体取反：正位 ay≈-1g
   float ax = imu[0];
@@ -2350,6 +2393,11 @@ void checkTilt()
     buzzEnd = 0;   // 同步清除待停止的非阻塞蜂鸣
   }
 
+  // 单独计算有效回正：平放或甩动不结束倒计时，朝上配置时计时继续。
+  const bool upright = !lyingFlat && fabsf(rollF) < TILT_OFF &&
+                       fabsf(pitchAccF) < TILT_OFF && fabsf(aNorm - 1.0f) < 0.25f;
+  const bool returnReady = uprightReturn.update(now, !dashboardMode && upright);
+
   // 开机保护：先回到竖立正位（非平放且接近 0°）再启用倾斜切换，避免开机手持/斜放误入倒计时
   if (bootTiltGuard)
   {
@@ -2367,14 +2415,15 @@ void checkTilt()
     if (rollF < -TILT_ON) startPomodoro(breakMinutes, 3, false);
   }
 
-  // 番茄钟模式且回正：返回仪表盘
-  if (!dashboardMode && fabsf(rollF) < TILT_OFF)
+  // 连续稳定回正 500ms 才返回仪表盘；中途平放、晃动或采样中断会重新计时。
+  if (!dashboardMode && returnReady)
   {
     setRotationFix(0);
     gfx->fillScreen(BLACK);
 
     dashboardMode = true;
     pomoRunning   = false;
+    uprightReturn.reset();
 
     drawStaticUI();
     drawWeather();
@@ -2588,6 +2637,7 @@ void loop()
 
   // 仪表盘模式
   updateClock();
+  updateWifiStatus();
 
   // 检测就绪状态（预热完成 → 显示值；全部就绪 → 蜂鸣）
   checkReady();
