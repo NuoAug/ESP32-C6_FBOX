@@ -49,7 +49,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP46"
+#define FW_TAG "IMP47"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -685,6 +685,71 @@ void onWifiConnected()
   configTime(8 * 3600, 0, ntpServer);
 }
 
+/* 运行中重连：不扫描、不绘屏、不等待；每轮只推进一个连接步骤。
+ * 开机仍使用 connectWiFi，运行中轮询已经载入的凭据，不改变当前显示模式。 */
+void pollWifiReconnect()
+{
+  static bool offline = false;
+  static uint32_t offlineSince = 0;
+  static uint32_t phaseAt = 0;
+  static uint32_t roundEndedAt = 0;
+  static bool roundEnded = false;
+  static uint8_t phase = 0;  // 0=等待重试，1=断开后的冷却，2=连接中
+  static int nextGroup = 0;
+  const uint32_t now = millis();
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    if (offline) onWifiConnected();
+    offline = false;
+    roundEnded = false;
+    phase = 0;
+    nextGroup = 0;
+    return;
+  }
+  if (!offline)
+  {
+    offline = true;
+    offlineSince = now;
+    return;
+  }
+  if (now - offlineSince < 10000UL) return;
+  if (roundEnded && now - roundEndedAt < 10000UL) return;
+
+  if (phase == 0)
+  {
+    roundEnded = false;
+    while (nextGroup < cfgCnt && cfgSSID[nextGroup].length() == 0) ++nextGroup;
+    if (nextGroup >= cfgCnt)
+    {
+      nextGroup = 0;
+      roundEnded = true;
+      roundEndedAt = now;
+      return;
+    }
+    WiFi.disconnect();
+    phaseAt = now;
+    phase = 1;
+    return;
+  }
+  if (phase == 1)
+  {
+    if (now - phaseAt < 120UL) return;
+    Serial.printf("[WiFi] 后台重连第 %d/%d 组\n", nextGroup + 1, cfgCnt);
+    WiFi.begin(cfgSSID[nextGroup].c_str(), cfgPass[nextGroup].c_str());
+    phaseAt = now;
+    phase = 2;
+    return;
+  }
+  const wl_status_t status = WiFi.status();
+  if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ||
+      now - phaseAt >= 2000UL)
+  {
+    ++nextGroup;
+    phase = 0;
+  }
+}
+
 /* 全部失败：开启配置热点，连上后访问 http://192.168.4.1 重新配置 WiFi */
 void openAp()
 {
@@ -1306,6 +1371,25 @@ bool ens160Detected()
   return ((lo | (hi << 8)) == 0x0160);
 }
 
+/* 一次读取状态与预测数据；检查 ACK/长度，避免库 measure() 无限等新数据。
+ * DEVICE_STATUS(0x20): bit7=运行，bit6=错误，bit3:2=有效性，bit1=新数据。 */
+bool readValidEco2(uint16_t& raw)
+{
+  Wire.beginTransmission(0x53);
+  Wire.write(0x20);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)0x53, (uint8_t)6) != 6) return false;
+  uint8_t data[6];
+  for (int i = 0; i < 6; ++i) data[i] = Wire.read();
+  const uint8_t status = data[0];
+  if (!(status & 0x80) || (status & 0x40) || (status & 0x0C) || !(status & 0x02))
+    return false;
+  const uint16_t sample = data[4] | ((uint16_t)data[5] << 8);
+  if (sample < 400 || sample > 65000) return false;
+  raw = sample;
+  return true;
+}
+
 /* 读取温湿度和空气质量 */
 void readAir()
 {
@@ -1320,14 +1404,12 @@ void readAir()
   if (sensorReady && ens160Available)  // 预热完成且 ENS160 在线才读取
   {
     ens160.set_envdata(temp, hum);  // 设置补偿温湿度
-    ens160.measure();               // 触发测量
-    int raw = ens160.geteCO2();
-
-    // ENS160 预热不足/异常时会返回 0 或 8191：过滤异常，保留上次有效值
-    if (raw >= 400)
+    uint16_t raw;
+    if (readValidEco2(raw))
     {
-      if (raw > 5000) raw = 5000;   // 钳制上限，避免大数值溢出 CO2 显示框
-      eco2 = (eco2 * 2 + raw) / 3;  // 简单加权平均，抑制传感器噪音抖动
+      // 先验证状态，再做显示范围钳制；有效的高读数不能按魔数误丢弃。
+      const int displayed = raw > 5000 ? 5000 : raw;
+      eco2 = (eco2 * 2 + displayed) / 3;
     }
   }
 }
@@ -2463,15 +2545,8 @@ void loop()
 
   server.handleClient();   // 处理 Web 配置请求（配置热点模式下同样响应）
 
-  // 断线重连：断开 10 秒后重新阻塞式连接（内部重新扫描 + 逐组尝试）
-  if (!apMode && WiFi.status() != WL_CONNECTED &&
-      millis() - lastWifiReconnect > 10000)
-  {
-    lastWifiReconnect = millis();
-    Serial.printf("[WiFi] 掉线，status=%s，开始重连（%lus）\n",
-                  wifiStatusName(WiFi.status()), millis() / 1000UL);
-    connectWiFi();
-  }
+  // 运行中重连不清屏、不阻塞翻转检测和当前页面刷新。
+  if (!apMode) pollWifiReconnect();
 
   if (apMode)
   {
