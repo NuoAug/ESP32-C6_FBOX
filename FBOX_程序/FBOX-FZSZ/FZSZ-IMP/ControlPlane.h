@@ -229,7 +229,7 @@ void exitDebug() {
   debug = false; simulatedCo2 = simulatedWeather = -1;
   dashboardMode = timer.dashboard; pomoRunning = timer.running; pomoIsFocus = timer.focus;
   pomoMinutes = timer.minutes; pomoStart = timer.start;
-  alertState = -1; buzzEnd = 0; ledcWriteTone(BUZZER_PIN, 0); applyLedConfig();
+  alertState = -1; stopBuzzer(); applyLedConfig();
   redraw(); // Original monotonic start retained, so elapsed time is not lost.
 }
 void release() {
@@ -332,7 +332,7 @@ void dispatch(const Message& message) {
     if (*scene && strcmp(scene, "clock") && strcmp(scene, "focus") && strcmp(scene, "break") && strcmp(scene, "timeout")) { reply(owner, id, "INVALID_SCENE"); return; }
     simulatedCo2 = num(args, "co2", simulatedCo2); simulatedWeather = num(args, "weather", simulatedWeather);
     if (*scene) {
-      buzzEnd = 0; ledcWriteTone(BUZZER_PIN, 0);
+      stopBuzzer();
       if (!strcmp(scene, "clock")) { dashboardMode = true; pomoRunning = false; alertState = -1; }
       else { bool focus = strcmp(scene, "break") != 0; startPomodoro(focus ? focusMinutes : breakMinutes, focus ? 1 : 3, focus);
         if (!strcmp(scene, "timeout")) pomoStart = millis() - uint32_t(pomoMinutes) * 60000UL; }

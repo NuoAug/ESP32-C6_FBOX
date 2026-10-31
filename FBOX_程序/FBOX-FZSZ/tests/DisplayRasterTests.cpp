@@ -83,15 +83,20 @@ int main(int argc,char**argv) {
         fbox::dialRegion(block,x,y,progress);copyTile(actual,block,x,y);
       }
     fbox::dialRegion(full,0,0,progress);
+    for(int y=0;y<240;++y) for(int x=0;x<240;++x)
+      assert(full.pixels[y*240+x] == fbox::dialPixelReference(x,y,progress));
     assert(incremental==expected);
     for(int y=0;y<240;++y)for(int x=0;x<240;++x) {
       const float r=sqrtf(float((x-120)*(x-120)+(y-120)*(y-120)));
-      if(r>=111 || (r>106.5f && r<109.0f)) assert(actual.pixels[y*240+x]==0);
+      if(r>=111.5f || (r>106.5f && r<108.5f)) assert(actual.pixels[y*240+x]==0);
       // 只有独立进度环会随进度改变，白圈与刻度不受影响。
       if(r<100.5f || r>106.5f) assert(actual.pixels[y*240+x]==fbox::dialPixel(x,y,0));
     }
     previous=progress;
   }
+  assert(fbox::bounds(Orbitron_Bold_10,"12/31 23:59").width() <= 112);
+  assert(fbox::dialPixel(120,10,0)==0xFFFF);
+  assert(fbox::dialPixel(120,24,0)==0xFFFF);
   std::vector<uint16_t> preview(720*480);
   fbox::Surface output{preview.data(),720,480};
   for(int i=0;i<3;++i) {
@@ -112,6 +117,8 @@ int main(int argc,char**argv) {
     copyTile(output,full,i*240,0);
     const float progress=i==0?0.04f:(i==1?0.5f:1.0f);
     fbox::dialRegion(full,0,0,progress);
+    for(int y=0;y<240;++y) for(int x=0;x<240;++x)
+      assert(full.pixels[y*240+x] == fbox::dialPixelReference(x,y,progress));
     fbox::centered(full,Orbitron_Bold_16,i==0?"BREAK":(i==1?"FOCUS":"Timed out"),60,0xFFFF);
     tile.width=192;tile.height=48;fbox::dialRegion(tile,24,100,progress);
     fbox::timeText(tile,Orbitron_Bold_40,i==0?"04:48":(i==1?"100:00":"00:00"),40,0xFFFF);

@@ -26,7 +26,7 @@ class StableUpright {
       since_ = now;
     }
     lastSample_ = now;
-    return (uint32_t)(now - since_) >= 500U;
+    return (uint32_t)(now - since_) >= 200U;
   }
  private:
   bool tracking_ = false;

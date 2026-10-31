@@ -11,7 +11,7 @@
  *   竖立正放        → 仪表盘
  *   左翻（>30°）    → 专注 30 分钟，画面自动转正
  *   右翻（<-30°）   → 休息 5 分钟，画面自动转正
- *   稳定回正 0.5 秒 → 返回仪表盘
+ *   稳定回正 0.2 秒 → 返回仪表盘
  *   屏幕朝上/下平放 → 暂停翻转判定，不会误切换
  *   屏幕稳定朝上 3 秒开放蓝牙，未连接 90 秒关闭；USB 可随时配置。
  *
@@ -50,7 +50,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP50"
+#define FW_TAG "IMP51"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -310,7 +310,7 @@ bool breatheDir = true;
 unsigned long lastTilt = 0;
 unsigned long lastTiltRead = 0;  // 上次读取 BMI160 的时刻（节流 I2C，避免 loop 全速轮询）
 bool buzzerMuted = false;        // CO2 报警静音（前倾约 90° 静音）
-fbox::StableUpright uprightReturn; // 连续有效回正样本满 500ms 才结束本轮
+fbox::StableUpright uprightReturn; // 连续有效回正样本满 200ms 才结束本轮
 bool bootTiltGuard = true;       // 开机倾斜保护：先放平一次再启用倾斜切换
 int  rotOffsetX = 0;             // 绘制 X 偏移：旋转 3 需 +80，其余为 0（见 setRotationFix）
 
@@ -321,6 +321,7 @@ unsigned long lastSensor = 0;
 bool sensorReady  = false;        // 传感器预热完成
 bool ens160Available = false;     // ENS160 是否在线（未接硬件时为 false）
 bool timeSynced   = false;        // 首次 NTP 同步成功
+volatile bool weatherFetching = false;
 volatile bool weatherTried = false;  // 首次天气获取已尝试（天气任务写入，loop 读取）
 bool readyBeeped  = false;        // 就绪蜂鸣已响
 unsigned long preheatStart = 0;   // 预热计时起点
@@ -378,23 +379,39 @@ void setRotationFix(uint8_t r)
   rotOffsetX = (r == 3) ? 80 : 0;
 }
 
-/* 蜂鸣器：非阻塞发声。beep() 设置音调与截止时刻，beepUpdate() 在 loop 中到点关断。 */
-unsigned long buzzEnd = 0;   // 蜂鸣截止时刻（0=静音）
-
-void beep(int freq, int time_ms)
-{
-  ledcWriteTone(BUZZER_PIN, freq);
-  buzzEnd = millis() + time_ms;
-}
-
-void beepUpdate()
-{
-  if (buzzEnd && (long)(millis() - buzzEnd) >= 0)
-  {
-    buzzEnd = 0;
-    ledcWriteTone(BUZZER_PIN, 0);
+/* 蜂鸣器由独立任务独占 LEDC；屏幕绘制不能延长声音截止时间。
+ * 单槽队列只保留最新命令，静音可覆盖旧提示音；任务创建失败时保持静音。
+ */
+struct BuzzerCommand { int frequency; uint32_t durationMs; };
+QueueHandle_t buzzerQueue = nullptr;
+void buzzerTask(void*) {
+  BuzzerCommand command{};
+  TickType_t wait = portMAX_DELAY;
+  for (;;) {
+    if (xQueueReceive(buzzerQueue, &command, wait) == pdTRUE) {
+      ledcWriteTone(BUZZER_PIN, command.frequency);
+      wait = command.frequency > 0 ? max(TickType_t(1), pdMS_TO_TICKS(command.durationMs)) : portMAX_DELAY;
+    } else {
+      ledcWriteTone(BUZZER_PIN, 0);
+      wait = portMAX_DELAY;
+    }
   }
 }
+void beep(int freq, int time_ms) {
+  if (!buzzerQueue) return;
+  BuzzerCommand command{freq, uint32_t(max(1, time_ms))};
+  xQueueOverwrite(buzzerQueue, &command);
+}
+void stopBuzzer() { beep(0, 0); }
+void initBuzzer() {
+  ledcAttach(BUZZER_PIN, 3000, 10);
+  ledcWriteTone(BUZZER_PIN, 0);
+  buzzerQueue = xQueueCreate(1, sizeof(BuzzerCommand));
+  if (buzzerQueue && xTaskCreate(buzzerTask, "buzzer", 2048, nullptr, 3, nullptr) != pdPASS) {
+    vQueueDelete(buzzerQueue); buzzerQueue = nullptr;
+  }
+}
+
 
 /* ============================ WiFi / 网络 ============================ */
 
@@ -552,7 +569,7 @@ void pollWifiReconnect()
     if (now - phaseAt < 120UL) return;
     Serial.printf("[WiFi] 后台重连第 %d/%d 组\n", nextGroup + 1, cfgCnt);
     WiFi.begin(cfgSSID[nextGroup].c_str(), cfgPass[nextGroup].c_str());
-    wifiConnecting = true;
+    wifiConnecting = true; weatherDirty = true;
     phaseAt = now;
     phase = 2;
     return;
@@ -561,7 +578,7 @@ void pollWifiReconnect()
   if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL ||
       now - phaseAt >= 2000UL)
   {
-    wifiConnecting = false;
+    wifiConnecting = false; weatherDirty = true;
     WiFi.disconnect();
     ++nextGroup;
     phase = 0;
@@ -729,6 +746,7 @@ void weatherTask(void* pv)
       }
       else
       {
+        weatherFetching = true; weatherDirty = true;
         // 阶段①：高德 IP 定位；失败用兜底城市编码，保证天气功能仍可用
         if (!locOK)
         {
@@ -743,6 +761,7 @@ void weatherTask(void* pv)
         if (locOK)
         {
           fetchWeather();
+          weatherFetching = false;
           weatherTried = true;
           weatherDirty = true;   // 通知 loop 重绘天气框
         }
@@ -1176,7 +1195,7 @@ void drawWeather()
   gfx->fillRect(0, WBOX_Y + 1, WBOX_W, WBOX_H - 1, BLACK);  // 避开 y=WBOX_Y 顶部分隔线
 
   // 联网未完成 → 联网中；已尝试但无任何有效数据 → 无服务
-  if (controlWeatherIcon() < 0) { weatherStatus(weatherTried ? "No data" : "Waiting"); return; }
+  if (controlWeatherIcon() < 0) { weatherStatus(cfgCnt && amapKey[0] && (wifiConnecting || weatherFetching || (!weatherTried && WiFi.status() == WL_CONNECTED)) ? "Waiting" : "No data"); return; }
 
   // 天气名由天气任务写入、本函数读取，先拷贝到局部缓冲，避免跨任务显示窗读被写撕裂
   char name[16];
@@ -1202,13 +1221,18 @@ void drawWeather()
   // 最近一次拉取失败：继续显示旧数据，右下角标注最后更新时间（灰色小字）
   if (weatherStale || WiFi.status() != WL_CONNECTED)
   {
-    char tbuf[12];
+    char tbuf[20];
     if (lastWeatherOK > 0)
     {
       time_t local = lastWeatherOK + 8 * 3600;   // 东八区
       struct tm lt;
       gmtime_r(&local, &lt);
-      sprintf(tbuf, "%02d:%02d", lt.tm_hour, lt.tm_min);
+      time_t now = time(nullptr) + 8 * 3600;
+      struct tm today; gmtime_r(&now, &today);
+      if (today.tm_year == lt.tm_year && today.tm_yday == lt.tm_yday)
+        snprintf(tbuf, sizeof(tbuf), "%02d:%02d", lt.tm_hour, lt.tm_min);
+      else
+        snprintf(tbuf, sizeof(tbuf), "%02d/%02d %02d:%02d", lt.tm_mon+1, lt.tm_mday, lt.tm_hour, lt.tm_min);
     }
     else
     {
@@ -1340,6 +1364,17 @@ void drawValues()
 /* 重建独立的环形区域；后续只提交新进度附近 8x8 脏块，保留中心文字。 */
 void drawDial(float progress, float previous = -1.0f)
 {
+  // Initial page: five contiguous transfers instead of hundreds of tiny SPI windows.
+  if (previous < 0) {
+    const uint32_t started = micros();
+    for (int y=0; y<240; y+=48) {
+      fbox::Surface strip{displayTile,240,48};
+      fbox::dialRegion(strip,0,y,progress);
+      presentTile(strip,rotOffsetX,y);
+    }
+    Serial.printf("[display] dial full %lu us\n", (unsigned long)(micros()-started));
+    return;
+  }
   fbox::Surface tile{displayTile, 8, 8};
   for (int y = 8; y < 232; y += 8)
     for (int x = 8; x < 232; x += 8)
@@ -1355,8 +1390,7 @@ void drawTopLabel(const char* s, uint16_t color);   // 前向声明（定义在�
 
 void drawPomodoroUI()
 {
-  gfx->fillScreen(BLACK);
-
+  // The five strips cover the visible window, so a separate black frame is unnecessary.
   drawDial(0.0f);
 
   // 顶部标签：30 分钟为 FOCUS，5 分钟为 BREAK（按实测宽度居中，见 drawTopLabel）
@@ -1385,7 +1419,6 @@ void drawTopLabel(const char* value, uint16_t color)
 void startPomodoro(int minutes, uint8_t rot, bool isFocus)
 {
   setRotationFix(rot);
-  gfx->fillScreen(BLACK);
 
   pomoMinutes    = minutes;
   pomoIsFocus    = isFocus;
@@ -1458,7 +1491,7 @@ void pomoEndAlert()
   switch (alertState)
   {
     case 0:  // 滴1 开（蜂鸣 + 橙灯亮）
-      ledcWriteTone(BUZZER_PIN, 3000);
+      beep(3000, BEEP_ON);
       rgb.setPixelColor(0, 255, 120, 0);
       rgb.show();
       alertNext = millis() + BEEP_ON;
@@ -1466,7 +1499,7 @@ void pomoEndAlert()
       break;
 
     case 1:  // 滴1 关
-      ledcWriteTone(BUZZER_PIN, 0);
+      stopBuzzer();
       rgb.setPixelColor(0, 0, 0, 0);
       rgb.show();
       alertNext = millis() + GAP;
@@ -1474,7 +1507,7 @@ void pomoEndAlert()
       break;
 
     case 2:  // 滴2 开
-      ledcWriteTone(BUZZER_PIN, 3000);
+      beep(3000, BEEP_ON);
       rgb.setPixelColor(0, 255, 120, 0);
       rgb.show();
       alertNext = millis() + BEEP_ON;
@@ -1482,7 +1515,7 @@ void pomoEndAlert()
       break;
 
     default:  // 滴2 关（"等"）
-      ledcWriteTone(BUZZER_PIN, 0);
+      stopBuzzer();
       rgb.setPixelColor(0, 0, 0, 0);
       rgb.show();
       alertNext = millis() + BEAT;
@@ -1625,8 +1658,7 @@ void checkTilt()
   if (!buzzerMuted && lyingFlat && fabsf(pitchAccF) > 75.0f)
   {
     buzzerMuted = true;
-    ledcWriteTone(BUZZER_PIN, 0);
-    buzzEnd = 0;   // 同步清除待停止的非阻塞蜂鸣
+    stopBuzzer();
   }
 
   // 单独计算有效回正：平放或甩动不结束倒计时，朝上配置时计时继续。
@@ -1653,7 +1685,7 @@ void checkTilt()
     if (rollF < -TILT_ON) startPomodoro(breakMinutes, 3, false);
   }
 
-  // 连续稳定回正 500ms 才返回仪表盘；中途平放、晃动或采样中断会重新计时。
+  // 连续稳定回正 200ms 才返回仪表盘；中途平放、晃动或采样中断会重新计时。
   if (!dashboardMode && returnReady)
   {
     setRotationFix(0);
@@ -1670,7 +1702,7 @@ void checkTilt()
 
     // 复位结束提醒（停蜂鸣、灭灯；固定颜色模式则恢复设定色）
     alertState = -1;
-    ledcWriteTone(BUZZER_PIN, 0);
+    stopBuzzer();
     if (ledMode == 0)
     {
       rgb.setPixelColor(0, 0, 0, 0);
@@ -1777,7 +1809,7 @@ void setup()
   rgb.begin();
   rgb.show();
 
-  ledcAttach(BUZZER_PIN, 3000, 10);   // 蜂鸣器通道统一初始化一次
+  initBuzzer();   // 独立任务处理提示音截止，不依赖 loop 刷新
 
   aht.begin();
 
@@ -1818,7 +1850,6 @@ void loop()
 {
   esp_task_wdt_reset();   // 喂狗
 
-  beepUpdate();           // 到点关断非阻塞蜂鸣
 
   pollWifiReconnect();
   controlPoll();

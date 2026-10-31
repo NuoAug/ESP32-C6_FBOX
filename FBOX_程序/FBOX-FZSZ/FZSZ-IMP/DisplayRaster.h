@@ -4,6 +4,9 @@
 #include <math.h>
 #include <string.h>
 #include <gfxfont.h>
+#ifndef FBOX_GENERATE_DIAL_CACHE
+#include "DialCache.h"
+#endif
 
 namespace fbox {
 /** 主线程复用的 RGB565 局部画布。无动态分配；坐标按本地缓冲计算。
@@ -112,14 +115,14 @@ inline float clockwiseAngle(float dx, float dy) {
   return angle < 0 ? angle + kTau : angle;
 }
 /** 分层圆盘，坐标位于 240x240 可见区：
- * 外圈 R110 / 1px，进度环 R103.5 / 4px，刻度 R91..98。
+ * 外圈 R110 / 2px，进度环 R103.5 / 4px，刻度 R91..98。
  * 使用像素覆盖率给边缘混色；三个区域之间保留空隙，不叠画线段。
  */
-inline uint16_t dialPixel(int x, int y, float progress) {
+inline uint16_t dialPixelReference(int x, int y, float progress) {
   const float dx = (float)x - 120, dy = (float)y - 120;
   const float r = sqrtf(dx*dx + dy*dy);
-  if (r < 90 || r > 111) return 0;
-  const float outer = clamp01(1.0f - fabsf(r - 110.0f));
+  if (r < 90 || r > 112) return 0;
+  const float outer = clamp01(1.5f - fabsf(r - 110.0f));
   if (outer > 0) return shade565(0xFFFF, outer);
   const float angle = clockwiseAngle(dx, dy);
   if (r > 100.5f && r < 106.5f) {
@@ -139,10 +142,20 @@ inline uint16_t dialPixel(int x, int y, float progress) {
   const float delta = angle - tick * (kTau / 60.0f);
   const float along = r*cosf(delta), across = fabsf(r*sinf(delta));
   const bool major = tick % 5 == 0;
-  float a = clamp01((major ? 1.25f : 1.0f) - across);
+  float a = clamp01(1.5f - across);
   const float inner = major ? 91.0f : 94.0f;
   const float ends = fminf(clamp01(along - inner + 0.5f), clamp01(98.0f - along + 0.5f));
-  return shade565(major ? 0xBDF7 : 0x8410, a*ends);
+  return shade565(0xFFFF, a*ends);
+}
+inline uint16_t dialPixel(int x, int y, float progress) {
+#ifndef FBOX_GENERATE_DIAL_CACHE
+  if (x < 0 || y < 0 || x >= 240 || y >= 240) return 0;
+  const int distance2 = (x-120)*(x-120)+(y-120)*(y-120);
+  // Static dial is flash-resident; only active progress-ring pixels need floating point.
+  if (progress <= 0 || distance2 <= 10100 || distance2 >= 11343)
+    return dialBase[y*240+x];
+#endif
+  return dialPixelReference(x,y,progress);
 }
 inline void dialRegion(Surface& s, int originX, int originY, float progress) {
   for (int y = 0; y < s.height; ++y)
