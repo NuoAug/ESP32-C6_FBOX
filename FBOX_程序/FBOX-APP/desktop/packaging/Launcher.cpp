@@ -93,7 +93,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         fs::path root = fs::path(local) / L"FBOX" / L"runtime";
         CoTaskMemFree(local);
         // Honor this workstation's explicit cache location; other PCs use LocalAppData.
-        const fs::path requested = L"D:\\Desktop\\项目\\日志-缓存";
+        const fs::path requested = L"D:\\Desktop\\Project\\Log-Cache";
         if (fs::is_directory(requested))
             root = requested / L"FBOX-APP-runtime";
         root /= wide(digest.substr(0, 24));

@@ -1,6 +1,6 @@
 param(
-    [string]$BuildDir = 'D:\Desktop\项目\日志-缓存\FBOX-qt-build',
-    [string]$CacheRoot = 'D:\Desktop\项目\日志-缓存',
+    [string]$BuildDir = 'D:\Desktop\Project\Log-Cache\FBOX-qt-build',
+    [string]$CacheRoot = 'D:\Desktop\Project\Log-Cache',
     [string]$QtRoot = 'C:\Qt\6.12.0\msvc2022_64',
     [string]$VcVars = 'F:\VS Studio\Community\VC\Auxiliary\Build\vcvars64.bat'
 )

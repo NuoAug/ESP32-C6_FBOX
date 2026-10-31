@@ -11,7 +11,7 @@ cl /nologo /utf-8 /EHsc /std:c++17 /W4 /WX /FoZ:\FBOX-v48-tests.obj /FeZ:\FBOX-v
 Z:\FBOX-v48-tests.exe
 ```
 
-Z 盘实际指向 `D:\Desktop\项目\日志-缓存`。日志、临时文件和编译输出均放在该目录；测试结束后移除自己创建的映射。不得用已有盘符覆盖用户磁盘。
+Z 盘实际指向 `D:\Desktop\Project\Log-Cache`。日志、临时文件和编译输出均放在该目录；测试结束后移除自己创建的映射。不得用已有盘符覆盖用户磁盘。
 
 测试覆盖：
 - 180 分钟合法时长、到期前一毫秒、恰好到期和到期后。

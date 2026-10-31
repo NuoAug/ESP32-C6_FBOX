@@ -10,4 +10,4 @@ FBOX 系列共用控制台，当前产品 FZSZ / IMP50。两端使用原 Web 的
 
 主线已移除 AP/Web 配置，保留 WiFi/NTP/天气请求；原版与 Mirror 未改。保存成功后确认重启，灯光拖动只预览；调试显示斜水印，退出恢复真实状态。
 
-传输、分帧、RPC、会话与页面分离。productId/capabilities 为扩展入口，当前配置表单仍对应 FZSZ；新增产品需要配置适配器/页面，不能套用未知设备。全部缓存/产物在 D:/Desktop/项目/日志-缓存。单 EXE 为单文件分发、运行时解包动态 Qt；APK 当前为开发签名。
+传输、分帧、RPC、会话与页面分离。productId/capabilities 为扩展入口，当前配置表单仍对应 FZSZ；新增产品需要配置适配器/页面，不能套用未知设备。全部缓存/产物在 D:/Desktop/Project/Log-Cache。单 EXE 为单文件分发、运行时解包动态 Qt；APK 当前为开发签名。

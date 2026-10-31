@@ -21,7 +21,7 @@
 - v48/v49 的 180 分钟、到零提醒、稳定回正、固定数字格、局部缓冲和分离抗锯齿进度环保留；实机显示效果仍需验证。
 
 ## 构建、缓存和发布边界
-全部临时文件、日志、构建、运行时解包在 D:/Desktop/项目/日志-缓存。Z: 仅是该目录的临时 subst 映射，移除映射不删除实际文件。桌面 Build.ps1 和 packaging/Pack.ps1、移动 Build.ps1 可复建；Android 用 JDK 21，不使用当前 JBR 25。
+全部临时文件、日志、构建、运行时解包在 D:/Desktop/Project/Log-Cache。Z: 仅是该目录的临时 subst 映射，移除映射不删除实际文件。桌面 Build.ps1 和 packaging/Pack.ps1、移动 Build.ps1 可复建；Android 用 JDK 21，不使用当前 JBR 25。
 
 单 EXE 是包含动态 Qt 的自解包启动器，不宣称静态 Qt。打包附带 Qt 许可和 SBOM；替换 DLL 后直接启动解包目录内程序，启动器会恢复嵌入版本。当前无 Windows 代码签名、无 Android 正式签名。
 

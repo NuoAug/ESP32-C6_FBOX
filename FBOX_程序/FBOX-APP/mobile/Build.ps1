@@ -1,8 +1,8 @@
 param(
-    [string]$CacheRoot = 'D:\Desktop\项目\日志-缓存',
+    [string]$CacheRoot = 'D:\Desktop\Project\Log-Cache',
     [string]$Sdk = 'F:\AndroidStudio\SDK',
-    [string]$JavaHome = 'D:\Desktop\项目\日志-缓存\jdk21\jdk-21.0.13+9',
-    [string]$Gradle = 'D:\Desktop\项目\日志-缓存\gradle\gradle-8.13\bin\gradle.bat'
+    [string]$JavaHome = 'D:\Desktop\Project\Log-Cache\jdk21\jdk-21.0.13+9',
+    [string]$Gradle = 'D:\Desktop\Project\Log-Cache\gradle\gradle-8.13\bin\gradle.bat'
 )
 $ErrorActionPreference='Stop'
 $env:JAVA_HOME=$JavaHome; $env:ANDROID_HOME=$Sdk

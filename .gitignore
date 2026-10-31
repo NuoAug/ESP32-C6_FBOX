@@ -9,6 +9,7 @@ build/
 # 编辑器与工具本地配置
 .vscode/
 .trae/
+.vs/
 
 # 系统临时文件
 Thumbs.db

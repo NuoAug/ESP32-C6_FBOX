@@ -13,4 +13,4 @@ Kotlin 2.1.20 + Compose + ViewModel/StateFlow；minSdk 26、compile/target 36。
 
 PowerShell 7 执行 Build.ps1。默认外部缓存内 JDK 21 / Gradle 8.13、本机 F:/AndroidStudio/SDK。Android Studio Gradle JDK 请选 JDK 21，自带 JBR 25 与此 Gradle 组合不兼容。
 
-输出 日志-缓存/FBOX-android-build/app/outputs/apk/debug/app-debug.apk。脚本运行 assembleDebug/testDebugUnitTest，开发签名密钥放外部缓存。正式发布签名、上架和真机兼容性未完成。
+输出 Log-Cache/FBOX-android-build/app/outputs/apk/debug/app-debug.apk。脚本运行 assembleDebug/testDebugUnitTest，开发签名密钥放外部缓存。正式发布签名、上架和真机兼容性未完成。
