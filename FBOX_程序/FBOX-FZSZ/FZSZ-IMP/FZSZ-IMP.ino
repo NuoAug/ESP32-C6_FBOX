@@ -50,7 +50,7 @@
 /* ============================ 固件版本水印 ============================ */
 // 番茄钟页右下角显示的版本标记：用于确认设备上实际跑的是哪一版固件。
 // 调试期保留，稳定后可直接注释掉下面这一行（或删除绘制处）即可隐藏。
-#define FW_TAG "IMP51"
+#define FW_TAG "IMP52"
 
 /* ============================ 颜色定义 ============================ */
 #define BLACK  0x0000
@@ -809,16 +809,41 @@ bool readValidEco2(uint16_t& raw)
   return true;
 }
 
+/* 读取 AHT21：触发测量后状态忙最多等 150ms，读失败或超时返回 false 并保留上次值。
+ * 库内 getEvent 的 while(getStatus() & BUSY) 没有超时，状态读失败（0xFF）会永久卡住
+ * 主循环——串口日志表现为 loopTask 5s 未喂狗直接 TASK_WDT 复位。 */
+bool readAht()
+{
+  const uint8_t addr = 0x38;
+  uint8_t cmd[3] = {0xAC, 0x33, 0x00};
+  Wire.beginTransmission(addr);
+  Wire.write(cmd, sizeof(cmd));
+  if (Wire.endTransmission() != 0) return false;
+
+  bool ready = false;
+  for (int i = 0; i < 15; ++i)
+  {
+    // 与库一致：触发后直接读 1 字节状态，不再写寄存器指针
+    if (Wire.requestFrom(addr, (uint8_t)1) != 1) return false;
+    if (!(Wire.read() & 0x80)) { ready = true; break; }
+    delay(10);
+  }
+  if (!ready) { Serial.println("[AHT] status busy timeout"); return false; }
+
+  if (Wire.requestFrom(addr, (uint8_t)6) != 6) return false;
+  uint8_t d[6];
+  for (int i = 0; i < 6; ++i) d[i] = Wire.read();
+  uint32_t h = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | (d[3] >> 4);
+  int32_t t = ((int32_t)(d[3] & 0x0F) << 16) | ((int32_t)d[4] << 8) | d[5];
+  hum  = (float)h * 100.0f / 1048576.0f;
+  temp = (float)t * 200.0f / 1048576.0f - 50.0f;
+  return true;
+}
+
 /* 读取温湿度和空气质量 */
 void readAir()
 {
-  sensors_event_t humidity, tempEvent;
-
-  if (aht.getEvent(&humidity, &tempEvent))
-  {
-    temp = tempEvent.temperature;
-    hum  = humidity.relative_humidity;
-  }
+  readAht();   // 失败/超时保留上次温湿度，不阻塞主循环
 
   if (sensorReady && ens160Available)  // 预热完成且 ENS160 在线才读取
   {
@@ -1833,15 +1858,17 @@ void setup()
   xTaskCreate(weatherTask, "weather", 16384, NULL, 1, NULL);
   drawStaticUI(); readAir(); drawValues(); drawWeather();
 
-  // 看门狗：网络请求阻塞等导致 loop 卡死时自动复位恢复（60s 无喂狗触发）
-  // 长退避(5s+10s)下单次天气/定位最多约 30s，60s 超时留足余量
+  // 看门狗：loop 卡死时自动复位恢复（60s 无喂狗触发）。
+  // Arduino 核心启动时已按 sdkconfig 默认 5s 初始化 TWDT，再次 init 只会返回
+  // "TWDT already initialized" 并保持 5s；必须用 reconfigure 覆盖超时。
   esp_task_wdt_config_t wdtCfg = {
     .timeout_ms = 60000,
     .idle_core_mask = 0,
     .trigger_panic = true,
   };
-  esp_task_wdt_init(&wdtCfg);
-  esp_task_wdt_add(NULL);      // 监控当前 loop 任务
+  esp_err_t wdtErr = esp_task_wdt_reconfigure(&wdtCfg);
+  esp_err_t addErr = esp_task_wdt_add(NULL);      // 监控当前 loop 任务
+  Serial.printf("[WDT] reconfigure=%s add=%s\n", esp_err_to_name(wdtErr), esp_err_to_name(addErr));
 }
 
 /* ============================ 主循环 ============================ */
