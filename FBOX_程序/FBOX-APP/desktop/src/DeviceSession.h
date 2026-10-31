@@ -11,6 +11,8 @@ class DeviceSession final : public QObject {
     DeviceTransport transport;
     void command(const QString &name, const QJsonObject &args = {});
     void disconnectDevice();
+    /** 调试：本机会话模拟已连接设备，不访问串口或蓝牙。 */
+    void simulate();
     bool connected() const {
         return connected_;
     }
@@ -29,9 +31,11 @@ class DeviceSession final : public QObject {
     };
     void pump();
     void clear();
+    void handleResponse(const QString &name, const QJsonObject &data);
+    void respond(const QString &name, const QJsonObject &args);
     ProtocolClient protocol_;
     QQueue<Command> queue_;
     QTimer heartbeat_;
     bool connected_ = false, handshaking_ = false;
-    bool restarting_ = false;
+    bool restarting_ = false, simulated_ = false;
 };

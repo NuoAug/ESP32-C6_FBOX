@@ -9,7 +9,7 @@ Kotlin 2.1.20 + Compose + ViewModel/StateFlow；minSdk 26、compile/target 36。
 - ui/Screens.kt：内存配置草稿、表单和传感器；切页保留草稿，断开清空。
 - src/test：分帧与 RPC 回归。
 
-主线程协程协调页面，Bluetooth 回调交付异步结果。密码草稿只在内存。重力角和陀螺仪相对积分角分开展示，积分角会漂移。调试入口仅桌面端。
+主线程协程协调页面，Bluetooth 回调交付异步结果。密码草稿只在内存。重力角和陀螺仪相对积分角分开展示，积分角会漂移。调试入口：桌面端 `--simulate`，本机 `adb shell am start -n cn.fbox.console/.MainActivity --ez simulate true` 进入模拟连接，不扫描且不占用蓝牙。
 
 PowerShell 7 执行 Build.ps1。默认外部缓存内 JDK 21 / Gradle 8.13、本机 F:/AndroidStudio/SDK。Android Studio Gradle JDK 请选 JDK 21，自带 JBR 25 与此 Gradle 组合不兼容。
 

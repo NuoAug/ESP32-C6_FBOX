@@ -48,6 +48,8 @@ int main(int argc, char **argv) {
     ConsoleWindow window;
     window.show();
     const auto args = app.arguments();
+    if (args.contains("--simulate"))
+        window.simulateDevice();
     if (args.contains("--smoke-test")) {
         QTimer::singleShot(800, &app, [&] {
             const int index = args.indexOf("--screenshot");

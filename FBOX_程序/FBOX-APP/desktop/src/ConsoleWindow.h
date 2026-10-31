@@ -17,6 +17,8 @@ class ConsoleWindow final : public QMainWindow {
     Q_OBJECT
   public:
     explicit ConsoleWindow(QWidget *parent = nullptr);
+    /** 调试入口：跳过串口/蓝牙，直接进入模拟设备连接状态。 */
+    void simulateDevice();
 
   protected:
     void closeEvent(QCloseEvent *event) override;

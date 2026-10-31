@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 调试入口：--ez simulate true 时跳过搜索与蓝牙，直接进入模拟设备。
+        if (intent.getBooleanExtra("simulate", false)) model.simulate()
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
             val draft = remember(state.config) { state.config.takeIf { it.isNotEmpty() }?.let(::ConfigurationDraft) }

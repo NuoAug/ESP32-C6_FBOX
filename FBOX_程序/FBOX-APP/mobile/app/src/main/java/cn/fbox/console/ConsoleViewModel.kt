@@ -8,6 +8,7 @@ import cn.fbox.console.protocol.FboxClient
 import cn.fbox.console.transport.BleTransport
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Immutable UI snapshot. Configuration JSON is in-memory only and redacted by firmware. */
@@ -89,6 +90,43 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() = launchOperation { disconnectInternal() }
+
+    /** 调试：adb shell am start -n cn.fbox.console/.MainActivity --ez simulate true。不扫描、不占用蓝牙。 */
+    fun simulate() = launchOperation {
+        disconnectInternal()
+        connectionGeneration++
+        lateinit var rpc: FboxClient
+        val write: suspend (ByteArray) -> Unit = { bytes ->
+            val request = JSONObject(bytes.toString(Charsets.UTF_8).trim())
+            val command = request.optString("cmd")
+            val data = when (command) {
+                "hello" -> JSONObject().put("productId", "FZSZ").put("firmware", "SIM").put("name", "FBOX-SIM")
+                    .put("protocolVersion", 1).put("capabilities", JSONArray(listOf("wifi", "weather", "led", "pomodoro", "imu")))
+                "config.get" -> JSONObject("""{"revision":1,"name":"FBOX-SIM","focusMinutes":25,"breakMinutes":5,"hasWeatherKey":false,"wifi":[],"led":{"mode":0,"r":255,"g":180,"b":120,"brightness":120}}""")
+                else -> JSONObject()
+            }
+            val reply = JSONObject().put("v", 1).put("id", request.optInt("id")).put("ok", true).put("data", data)
+            rpc.decoder.accept((reply.toString() + "\n").toByteArray())
+            if (command == "telemetry.subscribe" && request.optJSONObject("args")?.optBoolean("enabled") == true) {
+                val event = JSONObject().put("v", 1).put("event", "telemetry").put("data", JSONObject()
+                    .put("accelG", JSONArray(listOf(0.0, 0.0, 1.0))).put("gravityDeg", JSONArray(listOf(0.0, 0.0)))
+                    .put("gyroDps", JSONArray(listOf(0.0, 0.0, 0.0))).put("gyroRelativeDeg", JSONArray(listOf(0.0, 0.0, 0.0)))
+                    .put("fusedDeg", JSONArray(listOf(0.0, 0.0))).put("imuValid", true)
+                    .put("temperature", 25.0).put("humidity", 50.0).put("co2", 800))
+                rpc.decoder.accept((event.toString() + "\n").toByteArray())
+            }
+        }
+        rpc = FboxClient(write) {}
+        val identity = rpc.request("hello")
+        check(identity.optInt("protocolVersion") == 1) { "设备协议版本不兼容" }
+        rpc.request("session.claim")
+        val config = rpc.request("config.get")
+        client = rpc
+        val array = identity.optJSONArray("capabilities")
+        val caps = (0 until (array?.length() ?: 0)).map { array!!.getString(it) }.toSet()
+        mutable.update { it.copy(connected = true, identity = "${identity.optString("name")} · ${identity.optString("firmware")}", capabilities = caps,
+            config = config.toString(), message = "调试模式：模拟设备已连接（无蓝牙链路）", page = 0) }
+    }
 
     private suspend fun disconnectInternal() {
         connectionGeneration++

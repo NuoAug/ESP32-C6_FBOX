@@ -185,6 +185,10 @@ ConsoleWindow::ConsoleWindow(QWidget *parent) : QMainWindow(parent) {
     });
 }
 
+void ConsoleWindow::simulateDevice() {
+    session_.simulate();
+}
+
 void ConsoleWindow::buildSettings() {
     auto *layout = new QVBoxLayout(settings_);
     layout->setSpacing(14);
